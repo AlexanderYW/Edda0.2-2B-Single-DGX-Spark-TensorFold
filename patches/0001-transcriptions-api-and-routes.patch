@@ -1,0 +1,967 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index b6ae9ad..fd414a9 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -65,6 +65,12 @@ pub const ImageInfo = @import("image_api.zig").ImageInfo;
+ pub const ImagePreview = @import("image_api.zig").ImagePreview;
+ pub const ImageObserver = @import("image_api.zig").ImageObserver;
+ pub const ImageSubmitError = error{ Closed, Busy, InvalidRequest, Unsupported };
++pub const TranscribeTask = @import("transcribe_api.zig").Task;
++pub const TranscribeInfo = @import("transcribe_api.zig").TranscribeInfo;
++pub const TranscribeRequest = @import("transcribe_api.zig").TranscribeRequest;
++pub const TranscribeSegment = @import("transcribe_api.zig").TranscribeSegment;
++pub const TranscribeResult = @import("transcribe_api.zig").TranscribeResult;
++pub const TranscribeError = @import("transcribe_api.zig").TranscribeError;
+ 
+ pub const Reason = enum { stop, length, cancelled, failed, silence };
+ pub const speech_guard = @import("speech_guard.zig");
+@@ -121,6 +127,8 @@ pub const Info = struct {
+     speech: ?SpeechInfo = null,
+     /// The engine serves one picture a request through `submit_image`; null: no image capability.
+     image: ?ImageInfo = null,
++    /// The engine transcribes audio through `transcribe` (/v1/audio/transcriptions and audio chat); null: none.
++    transcription: ?TranscribeInfo = null,
+     lanes: u32 = 1,
+     /// Server preflight prompt-plus-reply limit (0: the engine owns admission).
+     context_window: u32 = 0,
+@@ -383,6 +391,8 @@ pub const Engine = struct {
+         submit: *const fn (ctx: *anyopaque, id: Id, request: *const Request, sink: Sink) SubmitError!void,
+         submit_speech: ?*const fn (*anyopaque, Id, *const SpeechRequest, Sink) SpeechSubmitError!void = null,
+         submit_image: ?*const fn (*anyopaque, Id, *const ImageRequest, Sink) ImageSubmitError!void = null,
++        /// Transcribes a 16 kHz mono float32 waveform synchronously on the engine's device; null: no ASR engine.
++        transcribe: ?*const fn (*anyopaque, Allocator, *const TranscribeRequest) TranscribeError!TranscribeResult = null,
+         /// Ends a request between rounds; its ``finished`` (cancelled) still arrives. Unknown ids are ignored.
+         cancel: *const fn (ctx: *anyopaque, id: Id) void,
+         status: *const fn (ctx: *anyopaque, out: *Status, stream_tokens: []u32) void,
+@@ -439,6 +449,11 @@ pub const Engine = struct {
+         const f = e.vtable.submit_image orelse return error.Unsupported;
+         return f(e.ctx, id, request, sink);
+     }
++    /// The transcription hook, or Unsupported when this engine serves no ASR model.
++    pub fn transcribe(e: Engine, gpa: Allocator, request: *const TranscribeRequest) TranscribeError!TranscribeResult {
++        const f = e.vtable.transcribe orelse return error.Unsupported;
++        return f(e.ctx, gpa, request);
++    }
+     pub fn cancel(e: Engine, id: Id) void {
+         e.vtable.cancel(e.ctx, id);
+     }
+diff --git a/zig/src/core/engine_capabilities.zig b/zig/src/core/engine_capabilities.zig
+index a2668ce..2412a8f 100644
+--- a/zig/src/core/engine_capabilities.zig
++++ b/zig/src/core/engine_capabilities.zig
+@@ -25,6 +25,7 @@ pub const Capability = enum {
+     folded_memory,
+     vision,
+     speech,
++    transcription,
+     embeddings,
+     readouts,
+     rerank,
+@@ -51,7 +52,7 @@ test "engine capability reader: every Info boolean is published from its actual
+ 
+ test "engine capability reader: optional user features expose presence without reading their payload" {
+     const Info = @import("engine_api.zig").Info;
+-    inline for (.{ Capability.vision, Capability.speech, Capability.embeddings, Capability.readouts, Capability.rerank }) |key| {
++    inline for (.{ Capability.vision, Capability.speech, Capability.transcription, Capability.embeddings, Capability.readouts, Capability.rerank }) |key| {
+         var info: Info = .{};
+         try std.testing.expect(!info.capability(key));
+         const Payload = @typeInfo(@FieldType(Info, @tagName(key))).optional.child;
+diff --git a/zig/src/core/transcribe_api.zig b/zig/src/core/transcribe_api.zig
+new file mode 100644
+index 0000000..d8e3ca8
+--- /dev/null
++++ b/zig/src/core/transcribe_api.zig
+@@ -0,0 +1,61 @@
++//! Speech-to-text transcription API types shared between the HTTP server and ASR engines (Whisper, Edda-Duo).
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const Task = enum { transcribe, translate };
++
++pub const TranscribeInfo = struct {
++    sample_rate: u32 = 16000,
++    max_chunk_seconds: u32 = 30,
++    default_language: []const u8 = "da",
++    default_beams: u32 = 5,
++    max_beams: u32 = 16,
++    is_duo: bool = false,
++    default_ensemble_weight: f32 = 0.5,
++};
++
++pub const TranscribeRequest = struct {
++    /// 16 kHz mono float32 waveform.
++    pcm: []const f32,
++    /// ISO-639-1 language code (e.g. "da", "en"); null uses the model's default ("da" for Edda).
++    language: ?[]const u8 = null,
++    task: Task = .transcribe,
++    /// Optional initial-prompt token ids (without <|startofprev|>; capped to last 223 tokens by the engine).
++    prompt_ids: []const u32 = &.{},
++    /// When true, enable Whisper timestamp token generation and timestamp-guided >30 s seeking.
++    timestamps: bool = false,
++    /// Beam width (1 = greedy, 2..16 = beam search); null uses the checkpoint's default (5 for Edda v0.2).
++    num_beams: ?u32 = null,
++    /// Decoding temperature (0 = deterministic greedy / beam search).
++    temperature: f32 = 0.0,
++    /// For Edda-Duo: weight on the turbo model's log-probabilities (null = config.ensemble_weight, 0.5).
++    ensemble_weight: ?f32 = null,
++};
++
++pub const TranscribeSegment = struct {
++    id: u32,
++    /// Start frame of the 30 s window (10 ms per mel frame, matching OpenAI Whisper).
++    seek: u32,
++    start: f64,
++    end: f64,
++    tokens: []const u32,
++    avg_logprob: f64,
++};
++
++pub const TranscribeResult = struct {
++    tokens: []const u32,
++    segments: []const TranscribeSegment,
++    language: []const u8,
++    duration: f64,
++    encode_seconds: f64 = 0,
++    decode_seconds: f64 = 0,
++    num_beams: u32 = 1,
++
++    pub fn deinit(r: *const TranscribeResult, gpa: Allocator) void {
++        gpa.free(r.tokens);
++        for (r.segments) |seg| gpa.free(seg.tokens);
++        gpa.free(r.segments);
++    }
++};
++
++pub const TranscribeError = error{ Closed, Busy, InvalidRequest, Unsupported, Failed, OutOfMemory };
+diff --git a/zig/src/server/audio.zig b/zig/src/server/audio.zig
+index 6aa4d0e..ecf3cfc 100644
+--- a/zig/src/server/audio.zig
++++ b/zig/src/server/audio.zig
+@@ -16,7 +16,7 @@ pub const max_audio_bytes = body_limit;
+ 
+ /// The body limit of a route that reads chat messages: an hour of audio when the engine takes it.
+ pub fn bodyLimit(info: api.Info) usize {
+-    return if (info.audio != null) body_limit else http_body.limit;
++    return if (info.audio != null or info.transcription != null) body_limit else http_body.limit;
+ }
+ 
+ /// The audio token: the locator the template writes must be one added token, the one a clip's rows take.
+diff --git a/zig/src/server/auth_scope.zig b/zig/src/server/auth_scope.zig
+index 029585e..6de1bb4 100644
+--- a/zig/src/server/auth_scope.zig
++++ b/zig/src/server/auth_scope.zig
+@@ -64,15 +64,16 @@ fn validLabel(label: []const u8) bool {
+ const listing = [_][]const u8{ "/models", "/v1/models", "/v1/voices", "/api/tags", "/api/ps", "/api/version" };
+ const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness" };
+ const inferring = [_][]const u8{
+-    "/chat/completions",      "/v1/chat/completions", "/completions",           "/v1/completions",
+-    "/messages",              "/v1/messages",         "/messages/count_tokens", "/v1/messages/count_tokens",
+-    "/responses",             "/v1/responses",        "/tokenize",              "/v1/tokenize",
+-    "/detokenize",            "/v1/detokenize",       "/v1/audio/speech",       "/v1/embeddings",
+-    "/v1/images/generations", "/decisions",           "/v1/decisions",          "/systemone",
+-    "/v1/systemone",          "/rerank",              "/v1/rerank",             "/ocr",
+-    "/v1/ocr",                "/v2/rerank",           "/score",                 "/v1/score",
+-    "/api/chat",              "/api/generate",        "/api/embed",             "/api/show",
+-    "/apply-template",        "/v1/apply-template",
++    "/chat/completions",     "/v1/chat/completions",   "/completions",           "/v1/completions",
++    "/messages",             "/v1/messages",           "/messages/count_tokens", "/v1/messages/count_tokens",
++    "/responses",            "/v1/responses",          "/tokenize",              "/v1/tokenize",
++    "/detokenize",           "/v1/detokenize",         "/v1/audio/speech",       "/v1/audio/transcriptions",
++    "/audio/transcriptions", "/v1/audio/translations", "/v1/embeddings",         "/v1/images/generations",
++    "/decisions",            "/v1/decisions",          "/systemone",             "/v1/systemone",
++    "/rerank",               "/v1/rerank",             "/ocr",                   "/v1/ocr",
++    "/v2/rerank",            "/score",                 "/v1/score",              "/api/chat",
++    "/api/generate",         "/api/embed",             "/api/show",              "/apply-template",
++    "/v1/apply-template",
+ };
+ 
+ /// A gated request a key may make: the route as the dispatcher reads it, matched exactly, never by suffix.
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 8bfb4a2..fee84dc 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -54,6 +54,9 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
+         return routes.sendValue(conn, a, cx.status(), wrapError(a, err) catch return);
+     };
+     if (@import("auth_scope.zig").witnessDenial(conn.key_scopes, body)) |why| return @import("auth_scope_reply.zig").deny(conn, false, why);
++    if (is_chat and srv.info.transcription != null and !srv.info.text_generation) {
++        return @import("transcriptions.zig").postChat(srv, conn, a, body);
++    }
+     var client: ClientOut = .{ .conn = conn, .a = a, .startup_at = startup_at };
+     run(srv, a, client.out(), .{ .conn = conn }, is_chat, body);
+ }
+diff --git a/zig/src/server/request_gate.zig b/zig/src/server/request_gate.zig
+index 3de843f..c9d6392 100644
+--- a/zig/src/server/request_gate.zig
++++ b/zig/src/server/request_gate.zig
+@@ -16,6 +16,8 @@ pub const RouteKind = struct {
+     embedding: bool,
+     rerank: bool,
+     systemone: bool,
++    chat: bool = false,
++    transcription: bool = false,
+ };
+ 
+ /// The counts and lease a request holds from `enter` until its reply ends.
+@@ -62,6 +64,7 @@ pub const Entered = struct { held: Held, refusal: ?Refusal };
+ const embeddings_only = "{\"error\":{\"message\":\"this model produces embeddings; use POST /v1/embeddings\",\"type\":\"invalid_request_error\"}}";
+ const reranker_only = "{\"error\":{\"message\":\"this model is a reranker: use POST /v1/rerank\",\"type\":\"invalid_request_error\"}}";
+ const image_only = "{\"error\":{\"message\":\"this model is an image model: use POST /v1/images/generations\",\"type\":\"invalid_request_error\"}}";
++const transcription_only = "{\"error\":{\"message\":\"this model is a speech-to-text model: use POST /v1/audio/transcriptions or POST /v1/chat/completions with input_audio\",\"type\":\"invalid_request_error\"}}";
+ const readout_only = "{\"error\":{\"message\":\"this model answers decisions only; use POST /v1/systemone\",\"type\":\"invalid_request_error\"}}";
+ 
+ /// Takes the counts and any lease, then checks drain, admission, model kind and the wake; `held` stays held either way.
+@@ -96,6 +99,9 @@ fn modelKind(srv: *Server, kind: RouteKind) ?Refusal {
+     // an image-only engine answers only its own route: its text, embedding and rerank routes would return nothing
+     if (srv.info.image != null and !srv.info.text_generation and (kind.text or kind.embedding or kind.rerank))
+         return .{ .model_kind = image_only };
++    // a transcription-only engine answers /v1/audio/transcriptions and audio-bearing /v1/chat/completions
++    if (srv.info.transcription != null and !srv.info.text_generation and !kind.transcription and !kind.chat)
++        return .{ .model_kind = transcription_only };
+     // a readout engine answers System One decisions and nothing else
+     if (srv.info.readouts != null and !kind.systemone) return .{ .model_kind = readout_only };
+     return null;
+diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
+index 782786c..346d92e 100644
+--- a/zig/src/server/routes.zig
++++ b/zig/src/server/routes.zig
+@@ -1,5 +1,6 @@
+ //! Method and path dispatch, as ``do_GET``, ``do_POST`` and ``do_DELETE`` route them.
+ const speech = @import("speech.zig");
++const transcriptions = @import("transcriptions.zig");
+ const images = @import("images_generations.zig");
+ const embeddings = @import("embeddings.zig");
+ const std = @import("std");
+@@ -144,6 +145,8 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     }
+     for (tokens.paths) |r| if (std.mem.eql(u8, route, r)) return tokens.post(srv, conn, a, route);
+     const is_speech = std.mem.eql(u8, route, "/v1/audio/speech");
++    const is_transcription = std.mem.eql(u8, route, "/v1/audio/transcriptions") or std.mem.eql(u8, route, "/audio/transcriptions");
++    const is_translation = std.mem.eql(u8, route, "/v1/audio/translations");
+     const is_voices = srv.config.voice.manage and std.mem.eql(u8, route, "/v1/voices");
+     const is_images = std.mem.eql(u8, route, "/v1/images/generations");
+     const is_embedding = std.mem.eql(u8, route, "/v1/embeddings");
+@@ -161,19 +164,20 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     const is_ollama_generate = std.mem.eql(u8, route, "/api/generate");
+     const is_ollama_embed = std.mem.eql(u8, route, "/api/embed");
+     const is_ollama_show = std.mem.eql(u8, route, "/api/show");
+-    if (!is_voices and !is_ocr and !is_rerank and !is_embedding and !is_speech and !is_images and !is_slide and !is_slide_consolidate and imprint_op == null and !is_anthropic and !is_responses and !is_decisions and !is_systemone and !is_chat and !is_ollama_chat and !is_ollama_generate and !is_ollama_embed and !is_ollama_show and !std.mem.endsWith(u8, route, "/completions")) {
++    if (!is_voices and !is_ocr and !is_rerank and !is_embedding and !is_speech and !is_transcription and !is_translation and !is_images and !is_slide and !is_slide_consolidate and imprint_op == null and !is_anthropic and !is_responses and !is_decisions and !is_systemone and !is_chat and !is_ollama_chat and !is_ollama_generate and !is_ollama_embed and !is_ollama_show and !std.mem.endsWith(u8, route, "/completions")) {
+         discardBody(conn, a);
+         return unknown(conn, a);
+     }
+-    const group: api.load_ledger.RouteGroup = if (is_chat or is_ollama_chat or is_ollama_generate) .chat_completions else if (is_responses) .responses else if (is_anthropic) .messages else if (is_embedding or is_ollama_embed) .embeddings else if (is_speech) .speech else if (std.mem.endsWith(u8, route, "/completions")) .completions else .other;
++    const group: api.load_ledger.RouteGroup = if (is_chat or is_ollama_chat or is_ollama_generate) .chat_completions else if (is_responses) .responses else if (is_anthropic) .messages else if (is_embedding or is_ollama_embed) .embeddings else if (is_speech or is_transcription or is_translation) .speech else if (std.mem.endsWith(u8, route, "/completions")) .completions else .other;
+     const is_text = is_ocr or is_speech or is_anthropic or is_responses or is_decisions or is_systemone or is_chat or is_ollama_chat or is_ollama_generate or std.mem.endsWith(u8, route, "/completions");
+-    const kind: request_gate.RouteKind = .{ .text = is_text, .embedding = is_embedding or is_ollama_embed, .rerank = is_rerank, .systemone = is_systemone };
++    const kind: request_gate.RouteKind = .{ .text = is_text, .embedding = is_embedding or is_ollama_embed, .rerank = is_rerank, .systemone = is_systemone, .chat = is_chat, .transcription = is_transcription or is_translation };
+     var entered = request_gate.enter(srv, a, conn.key_digest, group, kind);
+     defer entered.held.release();
+     conn.lease = if (entered.held.lease) |*lease| lease else null; // n choices count each against the caps
+     defer conn.lease = null;
+     if (entered.refusal) |refusal| return refuse(conn, a, is_anthropic, refusal);
+     if (std.mem.eql(u8, route, "/v1/audio/speech")) return speech.post(srv, conn, a) catch {};
++    if (is_transcription or is_translation) return transcriptions.post(srv, conn, a, is_translation);
+     if (is_voices) return voice_routes.post(srv, conn, a);
+     if (is_images) return images.post(srv, conn, a) catch {};
+     if (is_embedding) return embeddings.post(srv, conn, a);
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index 022abfd..285c844 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -109,7 +109,7 @@ fn entries(srv: *Server, a: Allocator, ids: []const []const u8) ![]Value {
+     const data = try a.alloc(Value, ids.len);
+     const reasoning = try modelReasoning(a, srv);
+     for (ids, data) |id, *slot| {
+-        slot.* = try modelValue(a, id, info, created, reasoning, .of(info.vision, srv.video_decoder, info.audio != null));
++        slot.* = try modelValue(a, id, info, created, reasoning, .of(info.vision, srv.video_decoder, info.audio != null or info.transcription != null));
+     }
+     return data;
+ }
+@@ -148,6 +148,16 @@ fn modelValue(a: Allocator, id: []const u8, info: api.Info, created: i64, reason
+         try speech.put(a, "max_input_code_points", try json.intValue(a, @import("speech.zig").max_input_chars));
+         try m.put(a, "speech", .{ .object = speech });
+     }
++    if (info.transcription) |tr| {
++        const trans = try json.newObject(a);
++        try trans.put(a, "sample_rate_hz", try json.intValue(a, tr.sample_rate));
++        try trans.put(a, "max_chunk_seconds", try json.intValue(a, tr.max_chunk_seconds));
++        try trans.put(a, "default_language", .{ .string = tr.default_language });
++        try trans.put(a, "default_beams", try json.intValue(a, tr.default_beams));
++        try trans.put(a, "max_beams", try json.intValue(a, tr.max_beams));
++        try trans.put(a, "is_duo", .{ .bool = tr.is_duo });
++        try m.put(a, "transcription", .{ .object = trans });
++    }
+     if (info.capability(.reasoning)) if (reasoning) |r| try m.put(a, "reasoning", r);
+     try m.put(a, "input_types", try inputs.value(a)); // last: the keys before it keep their order and bytes (#3004)
+     return .{ .object = m };
+diff --git a/zig/src/server/transcriptions.zig b/zig/src/server/transcriptions.zig
+new file mode 100644
+index 0000000..c1503f4
+--- /dev/null
++++ b/zig/src/server/transcriptions.zig
+@@ -0,0 +1,664 @@
++//! POST /v1/audio/transcriptions (and /v1/audio/translations, plus audio-carrying /v1/chat/completions for ASR models).
++const std = @import("std");
++const api = @import("engine_api");
++const core = @import("core");
++const json = @import("json");
++const errors = @import("errors.zig");
++const http_body = @import("http_body.zig");
++const multipart = @import("multipart.zig");
++const routes = @import("routes.zig");
++const openai = @import("openai.zig");
++const ids = @import("ids.zig");
++const log = @import("log.zig");
++const audio_mod = @import("audio.zig");
++const Server = @import("server.zig").Server;
++const Conn = @import("http_conn.zig").Conn;
++const Value = json.Value;
++const Cx = errors.Cx;
++const Allocator = std.mem.Allocator;
++
++pub const ResponseFormat = enum { json, text, verbose_json, srt, vtt };
++
++const ParsedRequest = struct {
++    audio_bytes: []const u8,
++    filename: ?[]const u8 = null,
++    language: ?[]const u8 = null,
++    prompt: ?[]const u8 = null,
++    format: ResponseFormat = .json,
++    task: api.TranscribeTask = .transcribe,
++    timestamps: bool = false,
++    num_beams: ?u32 = null,
++    temperature: f32 = 0.0,
++    ensemble_weight: ?f32 = null,
++};
++
++pub fn post(srv: *Server, conn: *Conn, a: Allocator, translate_only: bool) void {
++    const info = srv.info.transcription orelse {
++        _ = http_body.read(conn, a, http_body.limit) catch {};
++        return routes.unknown(conn, a);
++    };
++    const req_id = ids.make(a, "transcr-", 24) catch return;
++    conn.id = req_id;
++    var cx: Cx = .{ .a = a, .request_id = req_id };
++    const raw_body = switch (http_body.read(conn, a, audio_mod.body_limit) catch {
++        conn.sendError(a, 500, "out of memory", null) catch {};
++        return;
++    }) {
++        .ok => |b| b,
++        .refused => |msg| {
++            _ = cx.refuse(msg) catch {};
++            return sendApiError(conn, a, &cx, "file");
++        },
++    };
++    const parsed = parseRequest(&cx, conn, raw_body, info, translate_only) catch {
++        return sendApiError(conn, a, &cx, "file");
++    };
++    const pcm = decodeAudio(a, srv.io, &cx, parsed.audio_bytes, parsed.filename) catch {
++        return sendApiError(conn, a, &cx, "file");
++    };
++    const prompt_ids: []const u32 = if (parsed.prompt) |p| blk: {
++        if (p.len == 0) break :blk &.{};
++        break :blk srv.text.encodePlain(a, p) catch {
++            _ = cx.refuse("could not tokenize initial prompt") catch {};
++            return sendApiError(conn, a, &cx, "prompt");
++        };
++    } else &.{};
++    const req: api.TranscribeRequest = .{
++        .pcm = pcm,
++        .language = parsed.language,
++        .task = parsed.task,
++        .prompt_ids = prompt_ids,
++        .timestamps = parsed.timestamps or parsed.format == .srt or parsed.format == .vtt,
++        .num_beams = parsed.num_beams,
++        .temperature = parsed.temperature,
++        .ensemble_weight = parsed.ensemble_weight,
++    };
++    const result = srv.engine.transcribe(a, &req) catch |e| {
++        const msg = switch (e) {
++            error.InvalidRequest => "invalid transcription request (check language, beams, or audio length)",
++            error.Unsupported => "this model does not support audio transcription",
++            error.Busy => "transcription engine is busy",
++            error.Closed => "server is shutting down",
++            error.OutOfMemory => "out of memory during transcription",
++            error.Failed => "transcription failed on device",
++        };
++        const status: u16 = if (e == error.InvalidRequest) 400 else if (e == error.Busy or e == error.Closed) 503 else 500;
++        log.line("{s} transcription error: {s}", .{ req_id, @errorName(e) });
++        sendStatusError(conn, a, status, msg);
++        return;
++    };
++    defer result.deinit(a);
++    sendFormatted(srv, conn, a, parsed.format, parsed.task, result);
++}
++
++/// Handles POST /v1/chat/completions carrying input_audio / audio_url when serving an ASR-only model.
++pub fn postChat(srv: *Server, conn: *Conn, a: Allocator, body: Value) void {
++    const info = srv.info.transcription orelse return routes.unknown(conn, a);
++    const req_id = ids.make(a, "chatcmpl-", 32) catch return;
++    conn.id = req_id;
++    var cx: Cx = .{ .a = a, .request_id = req_id };
++    const chat_req = parseChatAudio(&cx, body, info) catch {
++        return sendApiError(conn, a, &cx, "messages");
++    };
++    const pcm = decodeAudio(a, srv.io, &cx, chat_req.audio_bytes, null) catch {
++        return sendApiError(conn, a, &cx, "messages");
++    };
++    const prompt_ids: []const u32 = if (chat_req.prompt) |p| blk: {
++        if (p.len == 0) break :blk &.{};
++        break :blk srv.text.encodePlain(a, p) catch &.{};
++    } else &.{};
++    const req: api.TranscribeRequest = .{
++        .pcm = pcm,
++        .language = chat_req.language,
++        .task = chat_req.task,
++        .prompt_ids = prompt_ids,
++        .timestamps = chat_req.timestamps,
++        .num_beams = chat_req.num_beams,
++        .temperature = chat_req.temperature,
++        .ensemble_weight = chat_req.ensemble_weight,
++    };
++    const result = srv.engine.transcribe(a, &req) catch |e| {
++        const status: u16 = if (e == error.InvalidRequest) 400 else 500;
++        sendStatusError(conn, a, status, @errorName(e));
++        return;
++    };
++    defer result.deinit(a);
++    const text = decodeFullText(srv, a, result) catch return;
++    const named = openai.replyModel(srv, body);
++    const created = std.Io.Clock.real.now(srv.io).toSeconds();
++    const want_stream = body == .object and json.truthyField(body, "stream");
++    if (want_stream) {
++        sendChatStream(conn, a, req_id, created, named, text);
++        return;
++    }
++    const resp = buildChatCompletion(a, req_id, created, named, text, result) catch return;
++    routes.sendValue(conn, a, 200, resp);
++}
++
++fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
++    if (needle.len == 0) return true;
++    if (haystack.len < needle.len) return false;
++    var i: usize = 0;
++    while (i + needle.len <= haystack.len) : (i += 1) {
++        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
++    }
++    return false;
++}
++
++fn parseRequest(cx: *Cx, conn: *Conn, raw_body: []const u8, info: api.TranscribeInfo, translate_only: bool) errors.Refused!ParsedRequest {
++    const ct = conn.header("Content-Type") orelse "";
++    var out: ParsedRequest = .{ .audio_bytes = "", .task = if (translate_only) .translate else .transcribe };
++    if (containsIgnoreCase(ct, "multipart/form-data")) {
++        const bound = multipart.boundary(ct) orelse return cx.refuse("invalid multipart/form-data Content-Type boundary");
++        const parts = multipart.parse(cx.a, raw_body, bound) catch return cx.refuse("malformed multipart/form-data body");
++        for (parts) |p| {
++            const val = std.mem.trim(u8, p.body, " \t\r\n");
++            if (std.mem.eql(u8, p.name, "file")) {
++                out.audio_bytes = p.body;
++                out.filename = p.filename;
++            } else if (std.mem.eql(u8, p.name, "language")) {
++                if (val.len > 0) out.language = val;
++            } else if (std.mem.eql(u8, p.name, "prompt")) {
++                if (val.len > 0) out.prompt = val;
++            } else if (std.mem.eql(u8, p.name, "response_format")) {
++                out.format = try parseResponseFormat(cx, val);
++            } else if (std.mem.eql(u8, p.name, "temperature")) {
++                out.temperature = std.fmt.parseFloat(f32, val) catch return cx.refuse("temperature must be a number");
++            } else if (std.mem.eql(u8, p.name, "timestamp_granularities[]") or std.mem.eql(u8, p.name, "timestamp_granularities")) {
++                if (std.ascii.eqlIgnoreCase(val, "segment") or std.ascii.eqlIgnoreCase(val, "word")) out.timestamps = true;
++            } else if (std.mem.eql(u8, p.name, "timestamps")) {
++                out.timestamps = std.ascii.eqlIgnoreCase(val, "true") or std.mem.eql(u8, val, "1");
++            } else if (std.mem.eql(u8, p.name, "num_beams") or std.mem.eql(u8, p.name, "beams")) {
++                const n = std.fmt.parseInt(u32, val, 10) catch return cx.refuse("num_beams must be an integer");
++                if (n < 1 or n > info.max_beams) return cx.fail(.request, "num_beams must be between 1 and {d}", .{info.max_beams});
++                out.num_beams = n;
++            } else if (std.mem.eql(u8, p.name, "task")) {
++                if (std.ascii.eqlIgnoreCase(val, "translate")) {
++                    out.task = .translate;
++                } else if (std.ascii.eqlIgnoreCase(val, "transcribe")) {
++                    out.task = .transcribe;
++                } else return cx.refuse("task must be transcribe or translate");
++            } else if (std.mem.eql(u8, p.name, "ensemble_weight")) {
++                const w = std.fmt.parseFloat(f32, val) catch return cx.refuse("ensemble_weight must be a number");
++                if (!(w >= 0.0 and w <= 1.0)) return cx.refuse("ensemble_weight must be between 0 and 1");
++                out.ensemble_weight = w;
++            }
++        }
++    } else if (containsIgnoreCase(ct, "application/json")) {
++        const parsed_json = json.parse(cx.a, raw_body) catch return cx.refuse("invalid JSON body");
++        const doc = switch (parsed_json) {
++            .ok => |v| v,
++            else => return cx.refuse("invalid JSON body"),
++        };
++        if (doc != .object) return cx.refuse("request body must be a JSON object");
++        const b64 = doc.strField("audio") orelse doc.strField("file") orelse return cx.refuse("JSON transcription request must include base64 'audio' field");
++        out.audio_bytes = try decodeBase64OrDataUrl(cx, b64);
++        if (doc.strField("language")) |l| if (l.len > 0) {
++            out.language = l;
++        };
++        if (doc.strField("prompt")) |p| if (p.len > 0) {
++            out.prompt = p;
++        };
++        if (doc.strField("response_format")) |f| out.format = try parseResponseFormat(cx, f);
++        if (doc.get("temperature")) |t| if (t != .null) {
++            out.temperature = @floatCast(t.float64() orelse return cx.refuse("temperature must be a number"));
++        };
++        if (json.truthyField(doc, "timestamps")) out.timestamps = true;
++        if (doc.get("num_beams") orelse doc.get("beams")) |nb| if (nb != .null) {
++            const n = nb.int64() orelse return cx.refuse("num_beams must be an integer");
++            if (n < 1 or n > info.max_beams) return cx.fail(.request, "num_beams must be between 1 and {d}", .{info.max_beams});
++            out.num_beams = @intCast(n);
++        };
++        if (doc.strField("task")) |t| {
++            if (std.ascii.eqlIgnoreCase(t, "translate")) out.task = .translate else if (std.ascii.eqlIgnoreCase(t, "transcribe")) out.task = .transcribe else return cx.refuse("task must be transcribe or translate");
++        }
++        if (doc.get("ensemble_weight")) |ew| if (ew != .null) {
++            const w: f32 = @floatCast(ew.float64() orelse return cx.refuse("ensemble_weight must be a number"));
++            if (!(w >= 0.0 and w <= 1.0)) return cx.refuse("ensemble_weight must be between 0 and 1");
++            out.ensemble_weight = w;
++        };
++    } else {
++        return cx.refuse("POST /v1/audio/transcriptions requires multipart/form-data (with 'file') or application/json (with base64 'audio')");
++    }
++    if (out.audio_bytes.len == 0) return cx.refuse("missing required audio 'file' field");
++    return out;
++}
++
++fn parseResponseFormat(cx: *Cx, val: []const u8) errors.Refused!ResponseFormat {
++    if (std.ascii.eqlIgnoreCase(val, "json")) return .json;
++    if (std.ascii.eqlIgnoreCase(val, "text")) return .text;
++    if (std.ascii.eqlIgnoreCase(val, "verbose_json")) return .verbose_json;
++    if (std.ascii.eqlIgnoreCase(val, "srt")) return .srt;
++    if (std.ascii.eqlIgnoreCase(val, "vtt")) return .vtt;
++    return cx.refuse("response_format must be one of: json, text, verbose_json, srt, vtt");
++}
++
++fn parseChatAudio(cx: *Cx, body: Value, info: api.TranscribeInfo) errors.Refused!ParsedRequest {
++    if (body != .object) return cx.refuse("request body must be a JSON object");
++    var out: ParsedRequest = .{ .audio_bytes = "" };
++    const msgs = body.get("messages") orelse return cx.refuse("messages is required");
++    if (msgs != .array or msgs.array.len == 0) return cx.refuse("messages must be a non-empty array");
++    var found_audio: ?[]const u8 = null;
++    for (msgs.array) |m| {
++        if (m != .object) continue;
++        const content = m.get("content") orelse continue;
++        if (content != .array) continue;
++        for (content.array) |p| {
++            if (p != .object) continue;
++            const kind = p.strField("type") orelse continue;
++            if (std.mem.eql(u8, kind, "input_audio")) {
++                const ia = p.get("input_audio") orelse return cx.refuse("input_audio part must contain input_audio object");
++                if (ia != .object) return cx.refuse("input_audio must be an object");
++                const data = ia.strField("data") orelse return cx.refuse("input_audio must contain base64 data");
++                found_audio = try decodeBase64OrDataUrl(cx, data);
++            } else if (std.mem.eql(u8, kind, "audio_url")) {
++                const au = p.get("audio_url") orelse return cx.refuse("audio_url part must contain audio_url");
++                const url = if (au == .object) au.strField("url") orelse return cx.refuse("audio_url must contain url") else if (au == .string) au.string else return cx.refuse("audio_url must be string or object");
++                if (!std.ascii.startsWithIgnoreCase(url, "data:")) return cx.refuse("audio_url must be a data: URL; remote audio URLs are unsupported");
++                found_audio = try decodeBase64OrDataUrl(cx, url);
++            }
++        }
++    }
++    out.audio_bytes = found_audio orelse return cx.refuse("this ASR model requires an input_audio or audio_url part in messages (or use POST /v1/audio/transcriptions)");
++    if (body.strField("language")) |l| if (l.len > 0) {
++        out.language = l;
++    };
++    if (body.strField("prompt")) |p| if (p.len > 0) {
++        out.prompt = p;
++    };
++    if (body.get("temperature")) |t| if (t != .null) {
++        out.temperature = @floatCast(t.float64() orelse return cx.refuse("temperature must be a number"));
++    };
++    if (body.get("num_beams") orelse body.get("beams")) |nb| if (nb != .null) {
++        const n = nb.int64() orelse return cx.refuse("num_beams must be an integer");
++        if (n < 1 or n > info.max_beams) return cx.fail(.request, "num_beams must be between 1 and {d}", .{info.max_beams});
++        out.num_beams = @intCast(n);
++    };
++    if (json.truthyField(body, "timestamps")) out.timestamps = true;
++    if (body.get("ensemble_weight")) |ew| if (ew != .null) {
++        const w: f32 = @floatCast(ew.float64() orelse return cx.refuse("ensemble_weight must be a number"));
++        if (!(w >= 0.0 and w <= 1.0)) return cx.refuse("ensemble_weight must be between 0 and 1");
++        out.ensemble_weight = w;
++    };
++    return out;
++}
++
++fn decodeBase64OrDataUrl(cx: *Cx, raw: []const u8) errors.Refused![]const u8 {
++    var b64 = raw;
++    if (std.ascii.startsWithIgnoreCase(b64, "data:")) {
++        const comma = std.mem.indexOfScalar(u8, b64, ',') orelse return cx.refuse("invalid data URL: missing comma");
++        b64 = b64[comma + 1 ..];
++    }
++    // Strip whitespace that callers occasionally insert into base64 strings.
++    var cleaned: std.ArrayList(u8) = .empty;
++    try cleaned.ensureTotalCapacity(cx.a, b64.len);
++    for (b64) |ch| if (ch != ' ' and ch != '\n' and ch != '\r' and ch != '\t') cleaned.appendAssumeCapacity(ch);
++    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(cleaned.items) catch return cx.refuse("invalid base64 audio payload");
++    const out = try cx.a.alloc(u8, dec_len);
++    std.base64.standard.Decoder.decode(out, cleaned.items) catch return cx.refuse("invalid base64 audio payload");
++    return out;
++}
++
++/// Decodes WAV natively (PCM8/16/24/32, IEEE float32/64, any channels/sample rate -> 16 kHz mono f32),
++/// falling back to `ffmpeg` when available for compressed formats (MP3, FLAC, OGG, M4A, WebM, Opus).
++pub fn decodeAudio(a: Allocator, io: std.Io, cx: *Cx, bytes: []const u8, filename: ?[]const u8) errors.Refused![]f32 {
++    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WAVE")) {
++        return decodeWav16k(a, bytes) catch |e| switch (e) {
++            error.OutOfMemory => return error.OutOfMemory,
++            else => return cx.fail(.request, "invalid or unsupported WAV file ({s})", .{@errorName(e)}),
++        };
++    }
++    // Try ffmpeg for non-WAV formats (MP3, FLAC, OGG, M4A, WebM, etc.)
++    return decodeViaFfmpeg(a, io, bytes, filename) catch |e| switch (e) {
++        error.OutOfMemory => return error.OutOfMemory,
++        else => return cx.refuse("unsupported audio format: send a WAV file, or ensure ffmpeg is installed in the container for MP3/FLAC/OGG/M4A"),
++    };
++}
++
++fn le16(b: []const u8) u16 {
++    return std.mem.readInt(u16, b[0..2], .little);
++}
++fn le32(b: []const u8) u32 {
++    return std.mem.readInt(u32, b[0..4], .little);
++}
++
++pub fn decodeWav16k(a: Allocator, bytes: []const u8) ![]f32 {
++    if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WAVE"))
++        return error.NotWav;
++    var at: usize = 12;
++    var fmt: ?struct { tag: u16, channels: u16, rate: u32, bits: u16 } = null;
++    while (at + 8 <= bytes.len) {
++        const id = bytes[at..][0..4];
++        const raw_len = le32(bytes[at + 4 ..]);
++        const body_at = at + 8;
++        const avail = bytes.len - body_at;
++        // Allow streaming WAV headers whose data chunk size is 0 or 0xFFFFFFFF (use remaining bytes).
++        const len: usize = if (std.mem.eql(u8, id, "data") and (raw_len == 0 or raw_len == 0xFFFFFFFF or raw_len > avail)) avail else @min(@as(usize, raw_len), avail);
++        const body = bytes[body_at..][0..len];
++        if (std.mem.eql(u8, id, "fmt ")) {
++            if (len < 16) return error.BadWav;
++            var tag = le16(body);
++            const channels = le16(body[2..]);
++            const rate = le32(body[4..]);
++            const bits = le16(body[14..]);
++            if (tag == 0xFFFE and len >= 40) tag = le16(body[24..]); // WAVE_FORMAT_EXTENSIBLE subformat
++            fmt = .{ .tag = tag, .channels = channels, .rate = rate, .bits = bits };
++        } else if (std.mem.eql(u8, id, "data")) {
++            const f = fmt orelse return error.BadWav;
++            if (f.channels == 0 or f.channels > 16) return error.BadWavChannels;
++            if (f.rate < 4000 or f.rate > 192000) return error.BadWavRate;
++            const bps = f.bits / 8;
++            if (bps == 0 or f.bits % 8 != 0) return error.BadWavBits;
++            const frame_bytes = @as(usize, f.channels) * bps;
++            const n_frames = len / frame_bytes;
++            if (n_frames == 0) return error.EmptyAudio;
++            const mono = try a.alloc(f32, n_frames);
++            errdefer a.free(mono);
++            const inv_ch: f32 = 1.0 / @as(f32, @floatFromInt(f.channels));
++            for (0..n_frames) |fr| {
++                var sum: f32 = 0;
++                const base = fr * frame_bytes;
++                for (0..f.channels) |ch| {
++                    const p = body[base + ch * bps ..];
++                    const sample: f32 = if (f.tag == 1 and f.bits == 8)
++                        (@as(f32, @floatFromInt(p[0])) - 128.0) / 128.0
++                    else if (f.tag == 1 and f.bits == 16)
++                        @as(f32, @floatFromInt(@as(i16, @bitCast(le16(p))))) / 32768.0
++                    else if (f.tag == 1 and f.bits == 24) blk: {
++                        const u: u32 = @as(u32, p[0]) | (@as(u32, p[1]) << 8) | (@as(u32, p[2]) << 16);
++                        const signed: i32 = @as(i32, @bitCast(u << 8)) >> 8;
++                        break :blk @as(f32, @floatFromInt(signed)) / 8388608.0;
++                    } else if (f.tag == 1 and f.bits == 32)
++                        @as(f32, @floatFromInt(@as(i32, @bitCast(le32(p))))) / 2147483648.0
++                    else if (f.tag == 3 and f.bits == 32)
++                        @bitCast(le32(p))
++                    else if (f.tag == 3 and f.bits == 64)
++                        @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, p[0..8], .little))))
++                    else
++                        return error.UnsupportedWavEncoding;
++                    sum += sample;
++                }
++                mono[fr] = sum * inv_ch;
++            }
++            if (f.rate == 16000) return mono;
++            const resampled = try core.audio.resample(a, mono, f.rate, 16000);
++            a.free(mono);
++            return resampled;
++        }
++        const step = len + (len & 1);
++        if (body_at + step <= at) break;
++        at = body_at + step;
++    }
++    return error.BadWav;
++}
++
++fn decodeViaFfmpeg(a: Allocator, io: std.Io, bytes: []const u8, filename: ?[]const u8) ![]f32 {
++    const rand_id = try ids.make(a, "tf-asr-", 16);
++    var ext: []const u8 = ".bin";
++    if (filename) |f| {
++        const base = std.fs.path.extension(f);
++        if (base.len >= 2 and base.len <= 8) {
++            var ok = true;
++            for (base[1..]) |c| if (!std.ascii.isAlphanumeric(c)) {
++                ok = false;
++            };
++            if (ok) ext = base;
++        }
++    }
++    const tmp_path = try std.fmt.allocPrint(a, "/tmp/{s}{s}", .{ rand_id, ext });
++    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = bytes });
++    defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
++    const res = try std.process.run(a, io, .{
++        .argv = &.{ "ffmpeg", "-v", "error", "-nostdin", "-i", tmp_path, "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1" },
++        .stdout_limit = .limited(256 << 20),
++        .stderr_limit = .limited(64 << 10),
++    });
++    defer a.free(res.stderr);
++    switch (res.term) {
++        .exited => |code| if (code != 0) {
++            a.free(res.stdout);
++            return error.FfmpegFailed;
++        },
++        else => {
++            a.free(res.stdout);
++            return error.FfmpegFailed;
++        },
++    }
++    const n = res.stdout.len / 4;
++    if (n == 0) {
++        a.free(res.stdout);
++        return error.EmptyAudio;
++    }
++    const out = try a.alloc(f32, n);
++    for (out, 0..) |*s, i| s.* = @bitCast(std.mem.readInt(u32, res.stdout[i * 4 ..][0..4], .little));
++    a.free(res.stdout);
++    return out;
++}
++
++fn decodeTokenSlice(srv: *const Server, a: Allocator, toks: []const u32) Allocator.Error![]u8 {
++    var clean: std.ArrayList(u32) = .empty;
++    defer clean.deinit(a);
++    for (toks) |t| {
++        if (t >= 50257 or srv.text.isSpecial(t)) continue;
++        try clean.append(a, t);
++    }
++    if (clean.items.len == 0) return try a.dupe(u8, "");
++    return srv.text.decode(a, clean.items);
++}
++
++fn decodeFullText(srv: *const Server, a: Allocator, result: api.TranscribeResult) Allocator.Error![]const u8 {
++    if (result.segments.len == 0) {
++        const raw = try decodeTokenSlice(srv, a, result.tokens);
++        return std.mem.trim(u8, raw, " \t\r\n");
++    }
++    var buf: std.ArrayList(u8) = .empty;
++    for (result.segments) |seg| {
++        const piece = std.mem.trim(u8, try decodeTokenSlice(srv, a, seg.tokens), " \t\r\n");
++        if (piece.len == 0) continue;
++        if (buf.items.len > 0) try buf.append(a, ' ');
++        try buf.appendSlice(a, piece);
++    }
++    return buf.items;
++}
++
++fn sendFormatted(srv: *const Server, conn: *Conn, a: Allocator, format: ResponseFormat, task: api.TranscribeTask, result: api.TranscribeResult) void {
++    const full_text = decodeFullText(srv, a, result) catch return;
++    switch (format) {
++        .text => {
++            sendPlain(conn, a, "text/plain; charset=utf-8", full_text);
++        },
++        .json => {
++            const o = json.newObject(a) catch return;
++            o.put(a, "text", .{ .string = full_text }) catch return;
++            routes.sendValue(conn, a, 200, .{ .object = o });
++        },
++        .verbose_json => {
++            const o = json.newObject(a) catch return;
++            o.put(a, "task", .{ .string = @tagName(task) }) catch return;
++            o.put(a, "language", .{ .string = result.language }) catch return;
++            o.put(a, "duration", .{ .float = result.duration }) catch return;
++            o.put(a, "text", .{ .string = full_text }) catch return;
++            const segs = a.alloc(Value, result.segments.len) catch return;
++            for (result.segments, segs) |seg, *slot| {
++                const so = json.newObject(a) catch return;
++                so.put(a, "id", json.intValue(a, seg.id) catch return) catch return;
++                so.put(a, "seek", json.intValue(a, seg.seek) catch return) catch return;
++                so.put(a, "start", .{ .float = seg.start }) catch return;
++                so.put(a, "end", .{ .float = seg.end }) catch return;
++                const seg_text = std.mem.trim(u8, decodeTokenSlice(srv, a, seg.tokens) catch return, " \t\r\n");
++                so.put(a, "text", .{ .string = seg_text }) catch return;
++                const tarr = a.alloc(Value, seg.tokens.len) catch return;
++                for (seg.tokens, tarr) |tid, *tslot| tslot.* = json.intValue(a, tid) catch return;
++                so.put(a, "tokens", .{ .array = tarr }) catch return;
++                so.put(a, "avg_logprob", .{ .float = seg.avg_logprob }) catch return;
++                slot.* = .{ .object = so };
++            }
++            o.put(a, "segments", .{ .array = segs }) catch return;
++            const tf = json.newObject(a) catch return;
++            tf.put(a, "encode_seconds", .{ .float = result.encode_seconds }) catch return;
++            tf.put(a, "decode_seconds", .{ .float = result.decode_seconds }) catch return;
++            tf.put(a, "num_beams", json.intValue(a, result.num_beams) catch return) catch return;
++            o.put(a, "tensorfold", .{ .object = tf }) catch return;
++            routes.sendValue(conn, a, 200, .{ .object = o });
++        },
++        .srt, .vtt => {
++            var out: std.ArrayList(u8) = .empty;
++            if (format == .vtt) out.appendSlice(a, "WEBVTT\n\n") catch return;
++            var idx: usize = 1;
++            for (result.segments) |seg| {
++                const seg_text = std.mem.trim(u8, decodeTokenSlice(srv, a, seg.tokens) catch return, " \t\r\n");
++                if (seg_text.len == 0) continue;
++                var s_buf: [32]u8 = undefined;
++                var e_buf: [32]u8 = undefined;
++                const sep: u8 = if (format == .srt) ',' else '.';
++                const s_ts = formatTimestamp(&s_buf, seg.start, sep);
++                const e_ts = formatTimestamp(&e_buf, seg.end, sep);
++                if (format == .srt) {
++                    out.print(a, "{d}\n{s} --> {s}\n{s}\n\n", .{ idx, s_ts, e_ts, seg_text }) catch return;
++                } else {
++                    out.print(a, "{s} --> {s}\n{s}\n\n", .{ s_ts, e_ts, seg_text }) catch return;
++                }
++                idx += 1;
++            }
++            sendPlain(conn, a, if (format == .srt) "application/x-subrip; charset=utf-8" else "text/vtt; charset=utf-8", out.items);
++        },
++    }
++}
++
++fn formatTimestamp(buf: *[32]u8, seconds: f64, ms_sep: u8) []const u8 {
++    const clamped = @max(0.0, seconds);
++    const total_ms: u64 = @intFromFloat(@round(clamped * 1000.0));
++    const ms = total_ms % 1000;
++    const total_s = total_ms / 1000;
++    const sec = total_s % 60;
++    const total_m = total_s / 60;
++    const min = total_m % 60;
++    const hrs = total_m / 60;
++    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}{c}{d:0>3}", .{ hrs, min, sec, ms_sep, ms }) catch "00:00:00.000";
++}
++
++fn sendPlain(conn: *Conn, a: Allocator, content_type: []const u8, body: []const u8) void {
++    conn.startResponse(200, null) catch return;
++    conn.addHeader("Content-Type", content_type) catch return;
++    var len_buf: [24]u8 = undefined;
++    conn.addHeader("Content-Length", std.fmt.bufPrint(&len_buf, "{d}", .{body.len}) catch return) catch return;
++    if (conn.close) conn.addHeader("Connection", "close") catch return;
++    _ = a;
++    conn.finish(body) catch {};
++}
++
++fn buildChatCompletion(a: Allocator, id: []const u8, created: i64, model: []const u8, text: []const u8, result: api.TranscribeResult) Allocator.Error!Value {
++    const o = try json.newObject(a);
++    try o.put(a, "id", .{ .string = id });
++    try o.put(a, "object", .{ .string = "chat.completion" });
++    try o.put(a, "created", try json.intValue(a, created));
++    try o.put(a, "model", .{ .string = model });
++    const msg = try json.newObject(a);
++    try msg.put(a, "role", .{ .string = "assistant" });
++    try msg.put(a, "content", .{ .string = text });
++    const ch = try json.newObject(a);
++    try ch.put(a, "index", .{ .int = "0" });
++    try ch.put(a, "message", .{ .object = msg });
++    try ch.put(a, "finish_reason", .{ .string = "stop" });
++    const choices = try a.alloc(Value, 1);
++    choices[0] = .{ .object = ch };
++    try o.put(a, "choices", .{ .array = choices });
++    const usage = try json.newObject(a);
++    try usage.put(a, "prompt_tokens", .{ .int = "0" });
++    try usage.put(a, "completion_tokens", try json.intValue(a, result.tokens.len));
++    try usage.put(a, "total_tokens", try json.intValue(a, result.tokens.len));
++    try o.put(a, "usage", .{ .object = usage });
++    const tf = try json.newObject(a);
++    try tf.put(a, "engine", .{ .string = "whisper" });
++    try tf.put(a, "duration_seconds", .{ .float = result.duration });
++    try tf.put(a, "encode_seconds", .{ .float = result.encode_seconds });
++    try tf.put(a, "decode_seconds", .{ .float = result.decode_seconds });
++    try tf.put(a, "num_beams", try json.intValue(a, result.num_beams));
++    try o.put(a, "tensorfold", .{ .object = tf });
++    return .{ .object = o };
++}
++
++fn sendChatStream(conn: *Conn, a: Allocator, id: []const u8, created: i64, model: []const u8, text: []const u8) void {
++    var payload: std.ArrayList(u8) = .empty;
++    const c1 = json.newObject(a) catch return;
++    c1.put(a, "id", .{ .string = id }) catch return;
++    c1.put(a, "object", .{ .string = "chat.completion.chunk" }) catch return;
++    c1.put(a, "created", json.intValue(a, created) catch return) catch return;
++    c1.put(a, "model", .{ .string = model }) catch return;
++    const d1 = json.newObject(a) catch return;
++    d1.put(a, "role", .{ .string = "assistant" }) catch return;
++    d1.put(a, "content", .{ .string = text }) catch return;
++    const ch1 = json.newObject(a) catch return;
++    ch1.put(a, "index", .{ .int = "0" }) catch return;
++    ch1.put(a, "delta", .{ .object = d1 }) catch return;
++    ch1.put(a, "finish_reason", .null) catch return;
++    const arr1 = a.alloc(Value, 1) catch return;
++    arr1[0] = .{ .object = ch1 };
++    c1.put(a, "choices", .{ .array = arr1 }) catch return;
++    const s1 = json.stringify(a, .{ .object = c1 }, .{}) catch return;
++    payload.print(a, "data: {s}\n\n", .{s1}) catch return;
++
++    const c2 = json.newObject(a) catch return;
++    c2.put(a, "id", .{ .string = id }) catch return;
++    c2.put(a, "object", .{ .string = "chat.completion.chunk" }) catch return;
++    c2.put(a, "created", json.intValue(a, created) catch return) catch return;
++    c2.put(a, "model", .{ .string = model }) catch return;
++    const ch2 = json.newObject(a) catch return;
++    ch2.put(a, "index", .{ .int = "0" }) catch return;
++    ch2.put(a, "delta", .{ .object = json.newObject(a) catch return }) catch return;
++    ch2.put(a, "finish_reason", .{ .string = "stop" }) catch return;
++    const arr2 = a.alloc(Value, 1) catch return;
++    arr2[0] = .{ .object = ch2 };
++    c2.put(a, "choices", .{ .array = arr2 }) catch return;
++    const s2 = json.stringify(a, .{ .object = c2 }, .{}) catch return;
++    payload.print(a, "data: {s}\n\ndata: [DONE]\n\n", .{s2}) catch return;
++
++    sendPlain(conn, a, "text/event-stream; charset=utf-8", payload.items);
++}
++
++fn sendApiError(conn: *Conn, a: Allocator, cx: *const Cx, param: ?[]const u8) void {
++    const err = openai.errorBody(a, cx, param) catch return;
++    routes.sendValue(conn, a, cx.status(), openai.wrapError(a, err) catch return);
++}
++
++fn sendStatusError(conn: *Conn, a: Allocator, code: u16, msg: []const u8) void {
++    const o = json.newObject(a) catch return;
++    o.put(a, "message", .{ .string = msg }) catch return;
++    o.put(a, "type", .{ .string = if (code == 400) "invalid_request_error" else "server_error" }) catch return;
++    routes.sendValue(conn, a, code, openai.wrapError(a, .{ .object = o }) catch return);
++}
++
++test "decodeWav16k: stereo PCM16 downmixes to mono and resamples to 16 kHz" {
++    const a = std.testing.allocator;
++    // 100 ms of 32 kHz stereo PCM16: L = +16384 (+0.5), R = +16384 (+0.5) -> mono = +0.5
++    const n_frames: usize = 3200;
++    const data_bytes = n_frames * 4;
++    var wav = try a.alloc(u8, 44 + data_bytes);
++    defer a.free(wav);
++    @memcpy(wav[0..4], "RIFF");
++    std.mem.writeInt(u32, wav[4..8], @intCast(36 + data_bytes), .little);
++    @memcpy(wav[8..16], "WAVEfmt ");
++    std.mem.writeInt(u32, wav[16..20], 16, .little);
++    std.mem.writeInt(u16, wav[20..22], 1, .little); // PCM
++    std.mem.writeInt(u16, wav[22..24], 2, .little); // stereo
++    std.mem.writeInt(u32, wav[24..28], 32000, .little);
++    std.mem.writeInt(u32, wav[28..32], 128000, .little);
++    std.mem.writeInt(u16, wav[32..34], 4, .little);
++    std.mem.writeInt(u16, wav[34..36], 16, .little);
++    @memcpy(wav[36..40], "data");
++    std.mem.writeInt(u32, wav[40..44], @intCast(data_bytes), .little);
++    for (0..n_frames) |i| {
++        std.mem.writeInt(i16, wav[44 + i * 4 ..][0..2], 16384, .little);
++        std.mem.writeInt(i16, wav[44 + i * 4 + 2 ..][0..2], 16384, .little);
++    }
++    const pcm = try decodeWav16k(a, wav);
++    defer a.free(pcm);
++    try std.testing.expectEqual(@as(usize, 1600), pcm.len);
++    for (pcm[200 .. pcm.len - 200]) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.5), v, 1e-2);
++}
++
++test "formatTimestamp: formats SRT comma and VTT dot timestamps" {
++    var buf: [32]u8 = undefined;
++    try std.testing.expectEqualStrings("01:02:03,456", formatTimestamp(&buf, 3723.456, ','));
++    try std.testing.expectEqualStrings("00:00:12.500", formatTimestamp(&buf, 12.5, '.'));
++}

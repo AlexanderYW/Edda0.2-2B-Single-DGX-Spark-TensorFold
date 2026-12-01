@@ -1,0 +1,3369 @@
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 95437ec..d3b98db 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -358,6 +358,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
+     const drama3 = @import("drama3_host.zig").hostTests(b, step, cuda, mods.core);
+     const native_modules = engines(b, host, .debug, cuda, mods.core, mods.lanes, mods.nemotron, mods.heat, mods.qwen35, mods.qwen_vision);
+     @import("zonos3.zig").hostTests(b, step, cuda, mods.core, mods.lanes, native_modules.api);
++    @import("whisper_cuda.zig").hostTests(b, step, cuda, mods.core, native_modules.api);
+     b.step("test-qwen-grants-host", "Qwen MTP head-cost and copy grants without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.qwen35, .filters = &.{"shared head costs:"} })).step);
+     b.step("test-nemotron-grants-host", "Nemotron shared head-cost and copy grants without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.nemotron, .filters = &.{"Nemotron shared prices:"} })).step);
+     b.step("test-nemotron-cuda-steps-host", "Nemotron CUDA's stepped prompt pass on the lanes, stopped before GPU work").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.nemotron, .filters = &.{"nemotron cuda steps:"} })).step);
+diff --git a/zig/build/cuda_engines.zig b/zig/build/cuda_engines.zig
+index d29df13..ffa9b68 100644
+--- a/zig/build/cuda_engines.zig
++++ b/zig/build/cuda_engines.zig
+@@ -80,6 +80,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+             .{ .name = "nemotron", .module = nemotron },
+             .{ .name = "drama3", .module = @import("drama3_host.zig").module(b, target, optimize, cuda, core) },
+             .{ .name = "zonos3", .module = @import("zonos3.zig").module(b, target, optimize, cuda, core, lanes) },
++            .{ .name = "whisper_cuda", .module = @import("whisper_cuda.zig").module(b, target, optimize, cuda, core, api) },
+             .{ .name = "lfm2", .module = lfm2Module(b, target, optimize, cuda, core) },
+             .{ .name = "core", .module = core },
+             .{ .name = "tensorfold", .module = core },
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index ef385b8..fda8c59 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -222,6 +222,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "zonos3_codec", .flags = glue }, // ours: ZONOS3's codec decoder in fp32
+     .{ .name = "zonos3_encoder", .flags = glue }, // ours: ZONOS3's codec encoder front end in fp32
+     .{ .name = "zonos3_teacher", .flags = glue }, // ours: ZONOS3's SSL teacher's attention and convolution in fp32
++    .{ .name = "whisper", .flags = glue }, // ours: Whisper & Edda-Duo FP16/FP32 ASR kernels (mel STFT, conv1d, enc/dec attention, beam KV)
+     .{ .name = "fn_int4", .flags = &.{"-O3"} }, // GPTQ int4 g128 routed experts and lm_head (fn_int4.cu)
+ };
+ 
+diff --git a/zig/build/whisper_cuda.zig b/zig/build/whisper_cuda.zig
+new file mode 100644
+index 0000000..3d6d76b
+--- /dev/null
++++ b/zig/build/whisper_cuda.zig
+@@ -0,0 +1,37 @@
++//! Whisper and Edda-Duo CUDA family module and GPU-free host tests.
++const std = @import("std");
++
++pub fn module(
++    b: *std.Build,
++    target: std.Build.ResolvedTarget,
++    optimize: std.builtin.OptimizeMode,
++    cuda: *std.Build.Module,
++    core: *std.Build.Module,
++    api: *std.Build.Module,
++) *std.Build.Module {
++    return b.createModule(.{
++        .root_source_file = b.path("zig/src/families/whisper/whisper.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .imports = &.{
++            .{ .name = "cuda", .module = cuda },
++            .{ .name = "core", .module = core },
++            .{ .name = "engine_api", .module = api },
++        },
++    });
++}
++
++pub fn hostTests(
++    b: *std.Build,
++    step: *std.Build.Step,
++    cuda: *std.Build.Module,
++    core: *std.Build.Module,
++    api: *std.Build.Module,
++) void {
++    const family = module(b, b.graph.host, .debug, cuda, core, api);
++    const run_family = b.addRunArtifact(b.addTest(.{ .root_module = family }));
++    const own = b.step("test-whisper-cuda-host", "Whisper / Edda-Duo config, mel, and decoding rules tests without a GPU");
++    step.dependOn(&run_family.step);
++    own.dependOn(&run_family.step);
++}
+diff --git a/zig/kernels/cuda/whisper.cu b/zig/kernels/cuda/whisper.cu
+new file mode 100644
+index 0000000..42203e6
+--- /dev/null
++++ b/zig/kernels/cuda/whisper.cu
+@@ -0,0 +1,660 @@
++// Native FP16/FP32 CUDA kernels for Whisper and Edda-Duo ASR (mel STFT, im2col conv1d,
++// LayerNorm, exact GELU, tiled bidirectional encoder attention, cached causal decoder
++// self-attention, precomputed cross-attention, beam KV reorder, and vocab log-softmax).
++#include <cuda_fp16.h>
++#include <math.h>
++#include <stdint.h>
++
++static __device__ __forceinline__ float exact_gelu(float x) {
++    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
++}
++
++// ---------------------------------------------------------------------------
++// 1. GPU Log-Mel Spectrogram (matches WhisperFeatureExtractor: n_fft=400, hop=160, 128 mels)
++// ---------------------------------------------------------------------------
++
++// Grid: (n_frames, 1, 1), Block: (256, 1, 1)
++// pcm: [n_samples] f32 (padded to 480000), window: [400] f32,
++// filterbank: [n_mels, 201] f32, cos_tab: [400] f32, sin_tab: [400] f32
++// out_mel: [n_mels, n_frames] f32 (raw log10), frame_max: [n_frames] f32
++extern "C" __global__ void whisper_mel_stft(
++    const float* __restrict__ pcm,
++    const float* __restrict__ window,
++    const float* __restrict__ filterbank,
++    const float* __restrict__ cos_tab,
++    const float* __restrict__ sin_tab,
++    float* __restrict__ out_mel,
++    float* __restrict__ frame_max,
++    int n_samples,
++    int n_frames,
++    int n_mels)
++{
++    const int t = blockIdx.x;
++    if (t >= n_frames) return;
++    const int tid = threadIdx.x;
++
++    __shared__ float sx[400];
++    __shared__ float sc[400];
++    __shared__ float ss[400];
++    __shared__ float sp[201];
++    __shared__ float smax[256];
++
++    for (int i = tid; i < 400; i += blockDim.x) {
++        int j = t * 160 + i - 200;
++        if (j < 0) j = -j;
++        if (j >= n_samples) j = 2 * (n_samples - 1) - j;
++        if (j < 0) j = 0;
++        if (j >= n_samples) j = n_samples - 1;
++        sx[i] = pcm[j] * window[i];
++        sc[i] = cos_tab[i];
++        ss[i] = sin_tab[i];
++    }
++    __syncthreads();
++
++    if (tid < 201) {
++        float re = 0.0f;
++        float im = 0.0f;
++        int idx = 0;
++        for (int i = 0; i < 400; ++i) {
++            float v = sx[i];
++            re += v * sc[idx];
++            im += v * ss[idx];
++            idx += tid;
++            if (idx >= 400) idx -= 400;
++        }
++        sp[tid] = re * re + im * im;
++    }
++    __syncthreads();
++
++    float local_max = -1e30f;
++    if (tid < n_mels) {
++        const float* fb = filterbank + tid * 201;
++        float acc = 0.0f;
++        for (int b = 0; b < 201; ++b) {
++            acc += fb[b] * sp[b];
++        }
++        float l = log10f(fmaxf(acc, 1e-10f));
++        out_mel[tid * n_frames + t] = l;
++        local_max = l;
++    }
++    smax[tid] = local_max;
++    __syncthreads();
++
++    for (int s = 128; s > 0; s >>= 1) {
++        if (tid < s) smax[tid] = fmaxf(smax[tid], smax[tid + s]);
++        __syncthreads();
++    }
++    if (tid == 0) frame_max[t] = smax[0];
++}
++
++// Grid: (1, 1, 1), Block: (256, 1, 1)
++extern "C" __global__ void whisper_mel_reduce_max(
++    const float* __restrict__ frame_max,
++    float* __restrict__ global_max,
++    int n_frames)
++{
++    __shared__ float smax[256];
++    float m = -1e30f;
++    for (int i = threadIdx.x; i < n_frames; i += blockDim.x) {
++        m = fmaxf(m, frame_max[i]);
++    }
++    smax[threadIdx.x] = m;
++    __syncthreads();
++    for (int s = 128; s > 0; s >>= 1) {
++        if (threadIdx.x < s) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + s]);
++        __syncthreads();
++    }
++    if (threadIdx.x == 0) global_max[0] = smax[0];
++}
++
++// Grid: ((n_mels * n_frames + 255) / 256, 1, 1), Block: (256, 1, 1)
++extern "C" __global__ void whisper_mel_normalize_f16(
++    const float* __restrict__ in_mel,
++    const float* __restrict__ global_max,
++    __half* __restrict__ out_f16,
++    int total)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= total) return;
++    const float floor_v = global_max[0] - 8.0f;
++    const float v = (fmaxf(in_mel[i], floor_v) + 4.0f) * 0.25f;
++    out_f16[i] = __float2half_rn(v);
++}
++
++// ---------------------------------------------------------------------------
++// 2. Conv1D im2col + elementwise kernels
++// ---------------------------------------------------------------------------
++
++// Conv1 im2col: input [c_in, t_in] channel-first -> dst [t_out, c_in * 3] row-major (stride=1, pad=1)
++extern "C" __global__ void whisper_im2col_cf_k3s1(
++    const __half* __restrict__ src,
++    __half* __restrict__ dst,
++    int c_in,
++    int t_in)
++{
++    const int total = t_in * c_in * 3;
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if (idx >= total) return;
++    const int k = idx % 3;
++    const int tmp = idx / 3;
++    const int c = tmp % c_in;
++    const int t = tmp / c_in;
++    const int st = t + k - 1;
++    dst[idx] = (st >= 0 && st < t_in) ? src[c * t_in + st] : __float2half_rn(0.0f);
++}
++
++// Conv2 im2col: input [t_in, c_in] row-major -> dst [t_out, c_in * 3] row-major (stride=2, pad=1)
++extern "C" __global__ void whisper_im2col_rm_k3s2(
++    const __half* __restrict__ src,
++    __half* __restrict__ dst,
++    int c_in,
++    int t_in,
++    int t_out)
++{
++    const int total = t_out * c_in * 3;
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if (idx >= total) return;
++    const int k = idx % 3;
++    const int tmp = idx / 3;
++    const int c = tmp % c_in;
++    const int t = tmp / c_in;
++    const int st = t * 2 + k - 1;
++    dst[idx] = (st >= 0 && st < t_in) ? src[st * c_in + c] : __float2half_rn(0.0f);
++}
++
++extern "C" __global__ void whisper_gelu_f16(__half* __restrict__ x, int n)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    x[i] = __float2half_rn(exact_gelu(__half2float(x[i])));
++}
++
++extern "C" __global__ void whisper_add_bias_gelu_f16(
++    __half* __restrict__ x,
++    const __half* __restrict__ bias,
++    int rows,
++    int cols)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= rows * cols) return;
++    const int c = i % cols;
++    const float v = __half2float(x[i]) + __half2float(bias[c]);
++    x[i] = __float2half_rn(exact_gelu(v));
++}
++
++extern "C" __global__ void whisper_add_pos_f16(
++    __half* __restrict__ x,
++    const __half* __restrict__ pos,
++    int n)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    x[i] = __float2half_rn(__half2float(x[i]) + __half2float(pos[i]));
++}
++
++extern "C" __global__ void whisper_add_residual_f16(
++    __half* __restrict__ y,
++    const __half* __restrict__ r,
++    int n)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    y[i] = __float2half_rn(__half2float(y[i]) + __half2float(r[i]));
++}
++
++extern "C" __global__ void whisper_add_bias_residual_f16(
++    __half* __restrict__ y,
++    const __half* __restrict__ bias,
++    const __half* __restrict__ r,
++    int rows,
++    int cols)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= rows * cols) return;
++    const int c = i % cols;
++    const float v = __half2float(y[i]) + __half2float(bias[c]) + __half2float(r[i]);
++    y[i] = __float2half_rn(v);
++}
++
++extern "C" __global__ void whisper_add_bias_f16(
++    __half* __restrict__ y,
++    const __half* __restrict__ bias,
++    int rows,
++    int cols)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= rows * cols) return;
++    const int c = i % cols;
++    y[i] = __float2half_rn(__half2float(y[i]) + __half2float(bias[c]));
++}
++
++// ---------------------------------------------------------------------------
++// 3. LayerNorm (FP32 accumulation, eps = 1e-5)
++// ---------------------------------------------------------------------------
++
++// Grid: (rows, 1, 1), Block: (256, 1, 1)
++extern "C" __global__ void whisper_layernorm_f16(
++    const __half* __restrict__ x,
++    const __half* __restrict__ w,
++    const __half* __restrict__ b,
++    __half* __restrict__ y,
++    int rows,
++    int d)
++{
++    const int row = blockIdx.x;
++    if (row >= rows) return;
++    const int tid = threadIdx.x;
++    const __half* xr = x + (size_t)row * d;
++    __half* yr = y + (size_t)row * d;
++
++    __shared__ float ssum[256];
++    float sum = 0.0f;
++    for (int i = tid; i < d; i += blockDim.x) {
++        sum += __half2float(xr[i]);
++    }
++    ssum[tid] = sum;
++    __syncthreads();
++    for (int s = 128; s > 0; s >>= 1) {
++        if (tid < s) ssum[tid] += ssum[tid + s];
++        __syncthreads();
++    }
++    const float mean = ssum[0] / (float)d;
++
++    float vsum = 0.0f;
++    for (int i = tid; i < d; i += blockDim.x) {
++        float diff = __half2float(xr[i]) - mean;
++        vsum += diff * diff;
++    }
++    ssum[tid] = vsum;
++    __syncthreads();
++    for (int s = 128; s > 0; s >>= 1) {
++        if (tid < s) ssum[tid] += ssum[tid + s];
++        __syncthreads();
++    }
++    const float inv = rsqrtf(ssum[0] / (float)d + 1e-5f);
++
++    for (int i = tid; i < d; i += blockDim.x) {
++        float n = (__half2float(xr[i]) - mean) * inv;
++        yr[i] = __float2half_rn(n * __half2float(w[i]) + __half2float(b[i]));
++    }
++}
++
++// ---------------------------------------------------------------------------
++// 4. Tiled Bidirectional Encoder Self-Attention (HD = 64, 4 warps = 4 query rows/block)
++// ---------------------------------------------------------------------------
++
++// Grid: ((T + 3) / 4, H, 1), Block: (128, 1, 1)
++// Q, K, V, O: [T, H * 64] FP16
++extern "C" __global__ void whisper_enc_attn_hd64(
++    const __half* __restrict__ Q,
++    const __half* __restrict__ K,
++    const __half* __restrict__ V,
++    __half* __restrict__ O,
++    int T,
++    int H)
++{
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int h = blockIdx.y;
++    const int q_row = blockIdx.x * 4 + warp;
++    const int D = H * 64;
++    const int h_off = h * 64;
++    const float scale = 0.125f; // 1 / sqrt(64)
++
++    float q0 = 0.0f, q1 = 0.0f;
++    if (q_row < T) {
++        const __half* qp = Q + (size_t)q_row * D + h_off;
++        q0 = __half2float(qp[lane]) * scale;
++        q1 = __half2float(qp[lane + 32]) * scale;
++    }
++
++    float m = -1e30f;
++    float l = 0.0f;
++    float o0 = 0.0f, o1 = 0.0f;
++
++    // BK = 32 keys/values staged in shared memory: 32 * 64 * 2 * 2 = 8192 bytes
++    __shared__ __half sk[32][64];
++    __shared__ __half sv[32][64];
++
++    for (int kv_base = 0; kv_base < T; kv_base += 32) {
++        const int kv_n = min(32, T - kv_base);
++        // 128 threads load 32 * 64 = 2048 halves (16 halves per thread)
++        for (int idx = tid; idx < kv_n * 64; idx += 128) {
++            const int r = idx >> 6;
++            const int c = idx & 63;
++            const size_t off = (size_t)(kv_base + r) * D + h_off + c;
++            sk[r][c] = K[off];
++            sv[r][c] = V[off];
++        }
++        __syncthreads();
++
++        if (q_row < T) {
++            for (int j = 0; j < kv_n; ++j) {
++                float dot = q0 * __half2float(sk[j][lane]) + q1 * __half2float(sk[j][lane + 32]);
++                dot += __shfl_xor_sync(0xffffffff, dot, 16);
++                dot += __shfl_xor_sync(0xffffffff, dot, 8);
++                dot += __shfl_xor_sync(0xffffffff, dot, 4);
++                dot += __shfl_xor_sync(0xffffffff, dot, 2);
++                dot += __shfl_xor_sync(0xffffffff, dot, 1);
++
++                float m_new = fmaxf(m, dot);
++                float alpha = expf(m - m_new);
++                float p = expf(dot - m_new);
++                l = l * alpha + p;
++                o0 = o0 * alpha + p * __half2float(sv[j][lane]);
++                o1 = o1 * alpha + p * __half2float(sv[j][lane + 32]);
++                m = m_new;
++            }
++        }
++        __syncthreads();
++    }
++
++    if (q_row < T) {
++        const float inv_l = 1.0f / l;
++        __half* op = O + (size_t)q_row * D + h_off;
++        op[lane] = __float2half_rn(o0 * inv_l);
++        op[lane + 32] = __float2half_rn(o1 * inv_l);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// 5. Decoder Embedding, KV Cache Store, Causal Self-Attention & Cross-Attention
++// ---------------------------------------------------------------------------
++
++// Grid: (B * T_q, 1, 1), Block: (256, 1, 1)
++extern "C" __global__ void whisper_dec_embed(
++    const uint32_t* __restrict__ tokens,
++    const __half* __restrict__ tok_emb,
++    const __half* __restrict__ pos_emb,
++    __half* __restrict__ out,
++    int B,
++    int T_q,
++    int pos_offset,
++    int D,
++    float emb_scale)
++{
++    const int row = blockIdx.x;
++    if (row >= B * T_q) return;
++    const int t = row % T_q;
++    const uint32_t tok = tokens[row];
++    const int pos = pos_offset + t;
++    const __half* te = tok_emb + (size_t)tok * D;
++    const __half* pe = pos_emb + (size_t)pos * D;
++    __half* dst = out + (size_t)row * D;
++    for (int d = threadIdx.x; d < D; d += blockDim.x) {
++        dst[d] = __float2half_rn(__half2float(te[d]) * emb_scale + __half2float(pe[d]));
++    }
++}
++
++// Write K_cur, V_cur [B, T_q, D] into k_cache, v_cache [max_beams, max_pos, D] at pos_offset..pos_offset+T_q
++// Grid: ((B * T_q * D + 255) / 256, 1, 1), Block: (256, 1, 1)
++extern "C" __global__ void whisper_dec_kv_store(
++    const __half* __restrict__ K_cur,
++    const __half* __restrict__ V_cur,
++    __half* __restrict__ k_cache,
++    __half* __restrict__ v_cache,
++    int B,
++    int T_q,
++    int pos_offset,
++    int max_pos,
++    int D)
++{
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    const int total = B * T_q * D;
++    if (idx >= total) return;
++    const int d = idx % D;
++    const int row = idx / D;
++    const int b = row / T_q;
++    const int t = row % T_q;
++    const size_t dst = ((size_t)b * max_pos + (pos_offset + t)) * D + d;
++    k_cache[dst] = K_cur[idx];
++    v_cache[dst] = V_cur[idx];
++}
++
++// Split-KV decoder causal self-attention (HD = 64, 4 warps split KV positions per (b, t, h))
++// Grid: (B * T_q, H, 1), Block: (128, 1, 1)
++extern "C" __global__ void whisper_dec_self_attn_hd64(
++    const __half* __restrict__ Q,
++    const __half* __restrict__ k_cache,
++    const __half* __restrict__ v_cache,
++    __half* __restrict__ O,
++    int B,
++    int T_q,
++    int pos_offset,
++    int max_pos,
++    int H)
++{
++    const int row = blockIdx.x;
++    if (row >= B * T_q) return;
++    const int b = row / T_q;
++    const int t = row % T_q;
++    const int h = blockIdx.y;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int D = H * 64;
++    const int h_off = h * 64;
++    const int kv_len = pos_offset + t + 1;
++    const float scale = 0.125f;
++
++    const __half* qp = Q + (size_t)row * D + h_off;
++    const float q0 = __half2float(qp[lane]) * scale;
++    const float q1 = __half2float(qp[lane + 32]) * scale;
++
++    const __half* kb = k_cache + (size_t)b * max_pos * D + h_off;
++    const __half* vb = v_cache + (size_t)b * max_pos * D + h_off;
++
++    float m = -1e30f;
++    float l = 0.0f;
++    float o0 = 0.0f, o1 = 0.0f;
++
++    for (int j = warp; j < kv_len; j += 4) {
++        const size_t off = (size_t)j * D;
++        float dot = q0 * __half2float(kb[off + lane]) + q1 * __half2float(kb[off + lane + 32]);
++        dot += __shfl_xor_sync(0xffffffff, dot, 16);
++        dot += __shfl_xor_sync(0xffffffff, dot, 8);
++        dot += __shfl_xor_sync(0xffffffff, dot, 4);
++        dot += __shfl_xor_sync(0xffffffff, dot, 2);
++        dot += __shfl_xor_sync(0xffffffff, dot, 1);
++
++        float m_new = fmaxf(m, dot);
++        float alpha = expf(m - m_new);
++        float p = expf(dot - m_new);
++        l = l * alpha + p;
++        o0 = o0 * alpha + p * __half2float(vb[off + lane]);
++        o1 = o1 * alpha + p * __half2float(vb[off + lane + 32]);
++        m = m_new;
++    }
++
++    __shared__ float sm[4];
++    __shared__ float sl[4];
++    __shared__ float so0[4][32];
++    __shared__ float so1[4][32];
++
++    if (lane == 0) {
++        sm[warp] = m;
++        sl[warp] = l;
++    }
++    so0[warp][lane] = o0;
++    so1[warp][lane] = o1;
++    __syncthreads();
++
++    if (warp == 0) {
++        float gm = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
++        float gl = 0.0f;
++        float go0 = 0.0f, go1 = 0.0f;
++        for (int w = 0; w < 4; ++w) {
++            if (sl[w] > 0.0f) {
++                float s = expf(sm[w] - gm);
++                gl += sl[w] * s;
++                go0 += so0[w][lane] * s;
++                go1 += so1[w][lane] * s;
++            }
++        }
++        const float inv_l = 1.0f / gl;
++        __half* op = O + (size_t)row * D + h_off;
++        op[lane] = __float2half_rn(go0 * inv_l);
++        op[lane + 32] = __float2half_rn(go1 * inv_l);
++    }
++}
++
++// Split-KV decoder cross-attention over precomputed encoder cross_K/cross_V [T_enc, D] (HD = 64)
++// Grid: (B * T_q, H, 1), Block: (128, 1, 1)
++extern "C" __global__ void whisper_dec_cross_attn_hd64(
++    const __half* __restrict__ Q,
++    const __half* __restrict__ cross_K,
++    const __half* __restrict__ cross_V,
++    __half* __restrict__ O,
++    int B,
++    int T_q,
++    int T_enc,
++    int H)
++{
++    const int row = blockIdx.x;
++    if (row >= B * T_q) return;
++    const int h = blockIdx.y;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int D = H * 64;
++    const int h_off = h * 64;
++    const float scale = 0.125f;
++
++    const __half* qp = Q + (size_t)row * D + h_off;
++    const float q0 = __half2float(qp[lane]) * scale;
++    const float q1 = __half2float(qp[lane + 32]) * scale;
++
++    const __half* kb = cross_K + h_off;
++    const __half* vb = cross_V + h_off;
++
++    float m = -1e30f;
++    float l = 0.0f;
++    float o0 = 0.0f, o1 = 0.0f;
++
++    for (int j = warp; j < T_enc; j += 4) {
++        const size_t off = (size_t)j * D;
++        float dot = q0 * __half2float(kb[off + lane]) + q1 * __half2float(kb[off + lane + 32]);
++        dot += __shfl_xor_sync(0xffffffff, dot, 16);
++        dot += __shfl_xor_sync(0xffffffff, dot, 8);
++        dot += __shfl_xor_sync(0xffffffff, dot, 4);
++        dot += __shfl_xor_sync(0xffffffff, dot, 2);
++        dot += __shfl_xor_sync(0xffffffff, dot, 1);
++
++        float m_new = fmaxf(m, dot);
++        float alpha = expf(m - m_new);
++        float p = expf(dot - m_new);
++        l = l * alpha + p;
++        o0 = o0 * alpha + p * __half2float(vb[off + lane]);
++        o1 = o1 * alpha + p * __half2float(vb[off + lane + 32]);
++        m = m_new;
++    }
++
++    __shared__ float sm[4];
++    __shared__ float sl[4];
++    __shared__ float so0[4][32];
++    __shared__ float so1[4][32];
++
++    if (lane == 0) {
++        sm[warp] = m;
++        sl[warp] = l;
++    }
++    so0[warp][lane] = o0;
++    so1[warp][lane] = o1;
++    __syncthreads();
++
++    if (warp == 0) {
++        float gm = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
++        float gl = 0.0f;
++        float go0 = 0.0f, go1 = 0.0f;
++        for (int w = 0; w < 4; ++w) {
++            if (sl[w] > 0.0f) {
++                float s = expf(sm[w] - gm);
++                gl += sl[w] * s;
++                go0 += so0[w][lane] * s;
++                go1 += so1[w][lane] * s;
++            }
++        }
++        const float inv_l = 1.0f / gl;
++        __half* op = O + (size_t)row * D + h_off;
++        op[lane] = __float2half_rn(go0 * inv_l);
++        op[lane + 32] = __float2half_rn(go1 * inv_l);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// 6. Beam KV Cache Reorder & Exact FP32 Log-Softmax
++// ---------------------------------------------------------------------------
++
++// Reorder self-attention K and V caches across all layers in one launch.
++// Cache layout: [n_layers, max_beams, max_pos, D]
++// Grid: (n_layers * B, seq_len, 1), Block: (256, 1, 1)
++extern "C" __global__ void whisper_reorder_kv(
++    const __half* __restrict__ k_src,
++    const __half* __restrict__ v_src,
++    __half* __restrict__ k_dst,
++    __half* __restrict__ v_dst,
++    const int32_t* __restrict__ parents,
++    int n_layers,
++    int B,
++    int max_beams,
++    int seq_len,
++    int max_pos,
++    int D)
++{
++    const int lb = blockIdx.x;
++    const int layer = lb / B;
++    const int b = lb % B;
++    const int pos = blockIdx.y;
++    if (layer >= n_layers || pos >= seq_len) return;
++    const int p = parents[b];
++    const size_t layer_stride = (size_t)max_beams * max_pos * D;
++    const size_t src_off = (size_t)layer * layer_stride + ((size_t)p * max_pos + pos) * D;
++    const size_t dst_off = (size_t)layer * layer_stride + ((size_t)b * max_pos + pos) * D;
++    for (int d = threadIdx.x; d < D; d += blockDim.x) {
++        k_dst[dst_off + d] = k_src[src_off + d];
++        v_dst[dst_off + d] = v_src[src_off + d];
++    }
++}
++
++// In-place exact FP32 log-softmax over [B, V].
++// Grid: (B, 1, 1), Block: (256, 1, 1)
++extern "C" __global__ void whisper_log_softmax_f32(
++    float* __restrict__ logits,
++    int B,
++    int V)
++{
++    const int b = blockIdx.x;
++    if (b >= B) return;
++    const int tid = threadIdx.x;
++    float* row = logits + (size_t)b * V;
++
++    __shared__ float sbuf[256];
++    float m = -1e30f;
++    for (int i = tid; i < V; i += blockDim.x) {
++        m = fmaxf(m, row[i]);
++    }
++    sbuf[tid] = m;
++    __syncthreads();
++    for (int s = 128; s > 0; s >>= 1) {
++        if (tid < s) sbuf[tid] = fmaxf(sbuf[tid], sbuf[tid + s]);
++        __syncthreads();
++    }
++    const float gmax = sbuf[0];
++
++    float sum = 0.0f;
++    for (int i = tid; i < V; i += blockDim.x) {
++        sum += expf(row[i] - gmax);
++    }
++    sbuf[tid] = sum;
++    __syncthreads();
++    for (int s = 128; s > 0; s >>= 1) {
++        if (tid < s) sbuf[tid] += sbuf[tid + s];
++        __syncthreads();
++    }
++    const float lse = gmax + logf(sbuf[0]);
++
++    for (int i = tid; i < V; i += blockDim.x) {
++        row[i] -= lse;
++    }
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index f8b0b8a..758c75f 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -225,6 +225,7 @@ pub const zonos3: []const u8 = if (available) &Blob("fatbin_zonos3").bytes else
+ pub const zonos3_codec: []const u8 = if (available) &Blob("fatbin_zonos3_codec").bytes else &.{};
+ pub const zonos3_encoder: []const u8 = if (available) &Blob("fatbin_zonos3_encoder").bytes else &.{};
+ pub const zonos3_teacher: []const u8 = if (available) &Blob("fatbin_zonos3_teacher").bytes else &.{};
++pub const whisper: []const u8 = if (available) &Blob("fatbin_whisper").bytes else &.{};
+ pub const gdn_train: []const u8 = if (available) &Blob("fatbin_gdn_train").bytes else &.{};
+ pub const train_q4: []const u8 = if (available) &Blob("fatbin_train_q4").bytes else &.{};
+ pub const train_attn: []const u8 = if (available) &Blob("fatbin_train_attn").bytes else &.{};
+diff --git a/zig/src/families/whisper/config.zig b/zig/src/families/whisper/config.zig
+new file mode 100644
+index 0000000..ce0db79
+--- /dev/null
++++ b/zig/src/families/whisper/config.zig
+@@ -0,0 +1,325 @@
++//! Whisper and Edda-Duo configuration parsing from HF config.json + generation_config.json.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const ModelConfig = struct {
++    d_model: u32,
++    encoder_layers: u32,
++    decoder_layers: u32,
++    encoder_attention_heads: u32,
++    decoder_attention_heads: u32,
++    encoder_ffn_dim: u32,
++    decoder_ffn_dim: u32,
++    num_mel_bins: u32,
++    max_source_positions: u32,
++    max_target_positions: u32,
++    vocab_size: u32,
++    scale_embedding: bool,
++    decoder_start_token_id: u32,
++    eos_token_id: u32,
++    bos_token_id: u32,
++
++    pub fn headDim(m: ModelConfig) u32 {
++        return m.d_model / m.encoder_attention_heads;
++    }
++
++    pub fn validate(m: ModelConfig) !void {
++        if (m.d_model == 0 or m.encoder_attention_heads == 0 or m.decoder_attention_heads == 0) return error.InvalidConfig;
++        if (m.encoder_attention_heads != m.decoder_attention_heads) return error.UnsupportedHeadLayout;
++        if (m.d_model % m.encoder_attention_heads != 0) return error.InvalidConfig;
++        if (m.headDim() != 64) return error.UnsupportedHeadDim;
++        if (m.encoder_layers == 0 or m.decoder_layers == 0) return error.InvalidConfig;
++        if (m.num_mel_bins == 0 or m.num_mel_bins > 256) return error.UnsupportedMelBins;
++        if (m.max_source_positions != 1500) return error.UnsupportedSourcePositions;
++        if (m.max_target_positions == 0 or m.max_target_positions > 1024) return error.UnsupportedTargetPositions;
++        if (m.vocab_size < 50366) return error.UnsupportedVocabSize;
++    }
++
++    pub fn weightBytes(m: ModelConfig) u64 {
++        const d: u64 = m.d_model;
++        const enc_ff: u64 = m.encoder_ffn_dim;
++        const dec_ff: u64 = m.decoder_ffn_dim;
++        const enc_elems: u64 =
++            // conv1 + conv2 + pos + ln
++            d * m.num_mel_bins * 3 + d + d * d * 3 + d + @as(u64, m.max_source_positions) * d + 2 * d +
++            // encoder layers: 4*d*d + 3*d (attn) + 2*d*enc_ff + enc_ff + d (ffn) + 4*d (2 LNs)
++            @as(u64, m.encoder_layers) * (4 * d * d + 2 * d * enc_ff + enc_ff + 8 * d);
++        const dec_elems: u64 =
++            // embed_tokens + embed_positions + ln
++            @as(u64, m.vocab_size) * d + @as(u64, m.max_target_positions) * d + 2 * d +
++            // decoder layers: self_attn + cross_attn + ffn + 3 LNs
++            @as(u64, m.decoder_layers) * (8 * d * d + 2 * d * dec_ff + dec_ff + 13 * d);
++        return (enc_elems + dec_elems) * 2; // FP16
++    }
++};
++
++pub const LangEntry = struct {
++    code: []const u8,
++    token_id: u32,
++};
++
++pub const GenerationConfig = struct {
++    default_language: []const u8 = "da",
++    default_beams: u32 = 5,
++    decoder_start_token_id: u32 = 50258,
++    eos_token_id: u32 = 50257,
++    no_timestamps_token_id: u32 = 50364,
++    prev_sot_token_id: u32 = 50362,
++    transcribe_token_id: u32 = 50360,
++    translate_token_id: u32 = 50359,
++    max_initial_timestamp_index: u32 = 50,
++    suppress_tokens: []u32 = &.{},
++    begin_suppress_tokens: []u32 = &.{},
++    lang_to_id: []LangEntry = &.{},
++
++    pub fn timestampBegin(g: GenerationConfig) u32 {
++        return g.no_timestamps_token_id + 1;
++    }
++
++    pub fn languageToken(g: GenerationConfig, lang: []const u8) ?u32 {
++        const norm = normalizeLangCode(lang);
++        for (g.lang_to_id) |e| {
++            if (std.ascii.eqlIgnoreCase(e.code, norm)) return e.token_id;
++        }
++        // Fallback for Danish / English on minimal configs without lang_to_id
++        if (std.ascii.eqlIgnoreCase(norm, "da")) return 50285;
++        if (std.ascii.eqlIgnoreCase(norm, "en")) return 50259;
++        return null;
++    }
++};
++
++pub fn normalizeLangCode(raw: []const u8) []const u8 {
++    var s = std.mem.trim(u8, raw, " \t\r\n");
++    if (std.mem.startsWith(u8, s, "<|") and std.mem.endsWith(u8, s, "|>") and s.len > 4) {
++        s = s[2 .. s.len - 2];
++    }
++    if (std.ascii.eqlIgnoreCase(s, "danish") or std.ascii.eqlIgnoreCase(s, "dansk") or std.ascii.eqlIgnoreCase(s, "da-dk") or std.ascii.eqlIgnoreCase(s, "da_dk")) return "da";
++    if (std.ascii.eqlIgnoreCase(s, "english") or std.ascii.eqlIgnoreCase(s, "en-us") or std.ascii.eqlIgnoreCase(s, "en-gb")) return "en";
++    if (std.ascii.eqlIgnoreCase(s, "swedish")) return "sv";
++    if (std.ascii.eqlIgnoreCase(s, "norwegian") or std.ascii.eqlIgnoreCase(s, "nb")) return "no";
++    if (std.ascii.eqlIgnoreCase(s, "german")) return "de";
++    if (std.ascii.eqlIgnoreCase(s, "french")) return "fr";
++    if (std.ascii.eqlIgnoreCase(s, "spanish")) return "es";
++    return s;
++}
++
++pub const CheckpointConfig = struct {
++    arena: std.heap.ArenaAllocator,
++    is_duo: bool,
++    ensemble_weight: f32,
++    primary: ModelConfig,
++    secondary: ?ModelConfig,
++    gen: GenerationConfig,
++
++    pub fn deinit(c: *CheckpointConfig) void {
++        c.arena.deinit();
++    }
++
++    pub fn totalWeightBytes(c: CheckpointConfig) u64 {
++        return c.primary.weightBytes() + if (c.secondary) |s| s.weightBytes() else 0;
++    }
++
++    pub fn load(gpa: Allocator, io: std.Io, dir: []const u8) !CheckpointConfig {
++        var arena = std.heap.ArenaAllocator.init(gpa);
++        errdefer arena.deinit();
++        const a = arena.allocator();
++
++        const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
++        const cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(8 << 20));
++        const gen_path = try std.fs.path.join(a, &.{ dir, "generation_config.json" });
++        const gen_bytes = std.Io.Dir.cwd().readFileAlloc(io, gen_path, a, .limited(4 << 20)) catch null;
++
++        return parse(arena, cfg_bytes, gen_bytes);
++    }
++
++    pub fn parse(arena_in: std.heap.ArenaAllocator, cfg_bytes: []const u8, gen_bytes: ?[]const u8) !CheckpointConfig {
++        var arena = arena_in;
++        errdefer arena.deinit();
++        const a = arena.allocator();
++
++        const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, cfg_bytes, .{});
++        if (doc != .object) return error.InvalidConfig;
++        const mt = strField(doc.object, "model_type") orelse return error.InvalidConfig;
++
++        var is_duo = false;
++        var ensemble_weight: f32 = 0.5;
++        var primary: ModelConfig = undefined;
++        var secondary: ?ModelConfig = null;
++        var gen_obj: ?std.json.ObjectMap = null;
++
++        if (std.mem.eql(u8, mt, "whisper")) {
++            primary = try parseModelObj(doc.object);
++        } else if (std.mem.eql(u8, mt, "edda_duo")) {
++            is_duo = true;
++            if (floatField(doc.object, "ensemble_weight")) |w| ensemble_weight = @floatCast(w);
++            const large_val = doc.object.get("large") orelse return error.InvalidConfig;
++            const turbo_val = doc.object.get("turbo") orelse return error.InvalidConfig;
++            if (large_val != .object or turbo_val != .object) return error.InvalidConfig;
++            primary = try parseModelObj(large_val.object);
++            secondary = try parseModelObj(turbo_val.object);
++            if (doc.object.get("large_generation")) |lg| if (lg == .object) {
++                gen_obj = lg.object;
++            };
++        } else {
++            return error.UnsupportedModelType;
++        }
++
++        try primary.validate();
++        if (secondary) |s| {
++            try s.validate();
++            if (s.vocab_size != primary.vocab_size or s.num_mel_bins != primary.num_mel_bins)
++                return error.MismatchedDuoConfigs;
++        }
++
++        if (gen_obj == null) {
++            if (gen_bytes) |gb| {
++                const gdoc = std.json.parseFromSliceLeaky(std.json.Value, a, gb, .{}) catch std.json.Value.null;
++                if (gdoc == .object) gen_obj = gdoc.object;
++            }
++        }
++
++        var gen: GenerationConfig = .{
++            .decoder_start_token_id = primary.decoder_start_token_id,
++            .eos_token_id = primary.eos_token_id,
++        };
++        if (gen_obj) |go| {
++            try parseGenObj(a, go, &gen);
++        }
++
++        return .{
++            .arena = arena,
++            .is_duo = is_duo,
++            .ensemble_weight = ensemble_weight,
++            .primary = primary,
++            .secondary = secondary,
++            .gen = gen,
++        };
++    }
++};
++
++fn parseModelObj(o: std.json.ObjectMap) !ModelConfig {
++    return .{
++        .d_model = intField(o, "d_model") orelse return error.InvalidConfig,
++        .encoder_layers = intField(o, "encoder_layers") orelse return error.InvalidConfig,
++        .decoder_layers = intField(o, "decoder_layers") orelse return error.InvalidConfig,
++        .encoder_attention_heads = intField(o, "encoder_attention_heads") orelse return error.InvalidConfig,
++        .decoder_attention_heads = intField(o, "decoder_attention_heads") orelse return error.InvalidConfig,
++        .encoder_ffn_dim = intField(o, "encoder_ffn_dim") orelse return error.InvalidConfig,
++        .decoder_ffn_dim = intField(o, "decoder_ffn_dim") orelse return error.InvalidConfig,
++        .num_mel_bins = intField(o, "num_mel_bins") orelse 128,
++        .max_source_positions = intField(o, "max_source_positions") orelse 1500,
++        .max_target_positions = intField(o, "max_target_positions") orelse 448,
++        .vocab_size = intField(o, "vocab_size") orelse return error.InvalidConfig,
++        .scale_embedding = boolField(o, "scale_embedding") orelse false,
++        .decoder_start_token_id = intField(o, "decoder_start_token_id") orelse 50258,
++        .eos_token_id = intField(o, "eos_token_id") orelse 50257,
++        .bos_token_id = intField(o, "bos_token_id") orelse 50257,
++    };
++}
++
++fn parseGenObj(a: Allocator, o: std.json.ObjectMap, g: *GenerationConfig) !void {
++    if (strField(o, "language")) |l| g.default_language = try a.dupe(u8, normalizeLangCode(l));
++    if (intField(o, "num_beams")) |b| if (b >= 1 and b <= 16) {
++        g.default_beams = b;
++    };
++    if (intField(o, "decoder_start_token_id")) |v| g.decoder_start_token_id = v;
++    if (intField(o, "eos_token_id")) |v| g.eos_token_id = v;
++    if (intField(o, "no_timestamps_token_id")) |v| g.no_timestamps_token_id = v;
++    if (intField(o, "prev_sot_token_id")) |v| g.prev_sot_token_id = v;
++    if (intField(o, "max_initial_timestamp_index")) |v| g.max_initial_timestamp_index = v;
++    if (o.get("task_to_id")) |t| if (t == .object) {
++        if (intField(t.object, "transcribe")) |v| g.transcribe_token_id = v;
++        if (intField(t.object, "translate")) |v| g.translate_token_id = v;
++    };
++    if (o.get("suppress_tokens")) |arr| if (arr == .array) {
++        g.suppress_tokens = try parseU32Array(a, arr.array.items);
++    };
++    if (o.get("begin_suppress_tokens")) |arr| if (arr == .array) {
++        g.begin_suppress_tokens = try parseU32Array(a, arr.array.items);
++    };
++    if (o.get("lang_to_id")) |lm| if (lm == .object) {
++        var list: std.ArrayList(LangEntry) = .empty;
++        var it = lm.object.iterator();
++        while (it.next()) |kv| {
++            if (kv.value_ptr.* != .integer or kv.value_ptr.integer < 0) continue;
++            const code = normalizeLangCode(kv.key_ptr.*);
++            try list.append(a, .{ .code = try a.dupe(u8, code), .token_id = @intCast(kv.value_ptr.integer) });
++        }
++        g.lang_to_id = try list.toOwnedSlice(a);
++    };
++}
++
++fn parseU32Array(a: Allocator, items: []const std.json.Value) ![]u32 {
++    var list: std.ArrayList(u32) = .empty;
++    for (items) |v| {
++        if (v == .integer and v.integer >= 0) try list.append(a, @intCast(v.integer));
++    }
++    return list.toOwnedSlice(a);
++}
++
++fn intField(o: std.json.ObjectMap, k: []const u8) ?u32 {
++    const v = o.get(k) orelse return null;
++    if (v == .integer and v.integer >= 0) return @intCast(v.integer);
++    return null;
++}
++
++fn floatField(o: std.json.ObjectMap, k: []const u8) ?f64 {
++    const v = o.get(k) orelse return null;
++    return switch (v) {
++        .float => |f| f,
++        .integer => |i| @floatFromInt(i),
++        else => null,
++    };
++}
++
++fn boolField(o: std.json.ObjectMap, k: []const u8) ?bool {
++    const v = o.get(k) orelse return null;
++    return if (v == .bool) v.bool else null;
++}
++
++fn strField(o: std.json.ObjectMap, k: []const u8) ?[]const u8 {
++    const v = o.get(k) orelse return null;
++    return if (v == .string) v.string else null;
++}
++
++test "config: parses edda-v0.2-large, turbo, and edda-v0.2-duo" {
++    const large_json =
++        \\{"model_type":"whisper","d_model":1280,"encoder_layers":32,"decoder_layers":32,
++        \\"encoder_attention_heads":20,"decoder_attention_heads":20,"encoder_ffn_dim":5120,
++        \\"decoder_ffn_dim":5120,"num_mel_bins":128,"max_source_positions":1500,
++        \\"max_target_positions":448,"vocab_size":51866,"scale_embedding":false,
++        \\"decoder_start_token_id":50258,"eos_token_id":50257,"bos_token_id":50257}
++    ;
++    const gen_json =
++        \\{"language":"da","num_beams":5,"no_timestamps_token_id":50364,
++        \\"begin_suppress_tokens":[220,50257],"suppress_tokens":[1,2],
++        \\"lang_to_id":{"<|da|>":50285,"<|en|>":50259},"task_to_id":{"transcribe":50360,"translate":50359}}
++    ;
++    var cfg = try CheckpointConfig.parse(std.heap.ArenaAllocator.init(std.testing.allocator), large_json, gen_json);
++    defer cfg.deinit();
++    try std.testing.expect(!cfg.is_duo);
++    try std.testing.expectEqual(@as(u32, 32), cfg.primary.decoder_layers);
++    try std.testing.expectEqual(@as(u32, 64), cfg.primary.headDim());
++    try std.testing.expectEqual(@as(u32, 5), cfg.gen.default_beams);
++    try std.testing.expectEqual(@as(u32, 50285), cfg.gen.languageToken("danish").?);
++    try std.testing.expectEqual(@as(u32, 50365), cfg.gen.timestampBegin());
++
++    const duo_json =
++        \\{"model_type":"edda_duo","ensemble_weight":0.5,
++        \\"large":{"model_type":"whisper","d_model":1280,"encoder_layers":32,"decoder_layers":32,
++        \\"encoder_attention_heads":20,"decoder_attention_heads":20,"encoder_ffn_dim":5120,
++        \\"decoder_ffn_dim":5120,"num_mel_bins":128,"max_source_positions":1500,
++        \\"max_target_positions":448,"vocab_size":51866},
++        \\"turbo":{"model_type":"whisper","d_model":1280,"encoder_layers":32,"decoder_layers":4,
++        \\"encoder_attention_heads":20,"decoder_attention_heads":20,"encoder_ffn_dim":5120,
++        \\"decoder_ffn_dim":5120,"num_mel_bins":128,"max_source_positions":1500,
++        \\"max_target_positions":448,"vocab_size":51866},
++        \\"large_generation":{"language":"da","num_beams":5,"lang_to_id":{"<|da|>":50285}}}
++    ;
++    var duo = try CheckpointConfig.parse(std.heap.ArenaAllocator.init(std.testing.allocator), duo_json, null);
++    defer duo.deinit();
++    try std.testing.expect(duo.is_duo);
++    try std.testing.expectEqual(@as(u32, 32), duo.primary.decoder_layers);
++    try std.testing.expectEqual(@as(u32, 4), duo.secondary.?.decoder_layers);
++    try std.testing.expectApproxEqAbs(@as(f32, 0.5), duo.ensemble_weight, 1e-6);
++}
+diff --git a/zig/src/families/whisper/decode.zig b/zig/src/families/whisper/decode.zig
+new file mode 100644
+index 0000000..d5e07e4
+--- /dev/null
++++ b/zig/src/families/whisper/decode.zig
+@@ -0,0 +1,653 @@
++//! Whisper and Edda-Duo decoding: logit processors (suppress, begin_suppress, timestamp rules),
++//! greedy & beam search, Edda-Duo log-prob ensembling, and >30 s chunking / timestamp seeking.
++const std = @import("std");
++const api = @import("engine_api");
++const cfg = @import("config.zig");
++const mel = @import("mel.zig");
++const eng = @import("engine.zig");
++const Allocator = std.mem.Allocator;
++
++const neg_inf: f32 = -std.math.inf(f32);
++const prompt_max_tokens: usize = 223; // OpenAI Whisper / Edda-Duo previous-text prompt cap
++
++/// Applies suppress_tokens, begin_suppress_tokens, and (when enabled) WhisperTimeStampLogitsProcessor
++/// directly to a single beam's log-probability row `lp[0..vocab]`.
++pub fn applyLogitsProcessors(
++    lp: []f32,
++    gen: cfg.GenerationConfig,
++    generated: []const u32,
++    timestamps: bool,
++) void {
++    // 1. Suppress forbidden tokens at every step
++    for (gen.suppress_tokens) |t| {
++        if (t < lp.len) lp[t] = neg_inf;
++    }
++
++    // 2. Begin-suppress tokens (step 0 when notimestamps; step 1 right after initial timestamp when timestamps)
++    const is_begin_text = if (timestamps) (generated.len == 1) else (generated.len == 0);
++    if (is_begin_text) {
++        for (gen.begin_suppress_tokens) |t| {
++            if (t < lp.len) lp[t] = neg_inf;
++        }
++    }
++
++    if (!timestamps) {
++        // Ensure no timestamp tokens leak when decoding without timestamps
++        const ts_begin = gen.timestampBegin();
++        if (ts_begin < lp.len) {
++            @memset(lp[ts_begin..], neg_inf);
++        }
++        return;
++    }
++
++    // 3. WhisperTimeStampLogitsProcessor (matches OpenAI Whisper & Hugging Face transformers)
++    const ts_begin: usize = gen.timestampBegin();
++    const eos: usize = gen.eos_token_id;
++    if (gen.no_timestamps_token_id < lp.len) lp[gen.no_timestamps_token_id] = neg_inf;
++
++    if (generated.len == 0) {
++        // First token MUST be a timestamp <= max_initial_timestamp_index (1.00 s)
++        @memset(lp[0..@min(ts_begin, lp.len)], neg_inf);
++        const max_init = ts_begin + gen.max_initial_timestamp_index + 1;
++        if (max_init < lp.len) @memset(lp[max_init..], neg_inf);
++        return;
++    }
++
++    const prev = generated[generated.len - 1];
++    const last_was_ts = prev >= ts_begin;
++    const penult_was_ts = if (generated.len < 2) true else (generated[generated.len - 2] >= ts_begin);
++
++    if (last_was_ts) {
++        if (penult_was_ts) {
++            // Two timestamps in a row (or initial timestamp): must emit text, not another timestamp
++            if (ts_begin < lp.len) @memset(lp[ts_begin..], neg_inf);
++        } else {
++            // Segment end timestamp: must emit either EOS or next segment start timestamp
++            for (0..@min(ts_begin, lp.len)) |v| {
++                if (v != eos) lp[v] = neg_inf;
++            }
++        }
++    }
++
++    // Monotonicity: timestamps cannot go backwards
++    var last_ts: ?usize = null;
++    var i: usize = generated.len;
++    while (i > 0) {
++        i -= 1;
++        if (generated[i] >= ts_begin) {
++            last_ts = generated[i];
++            break;
++        }
++    }
++    if (last_ts) |lt| {
++        const min_next = if (last_was_ts and !penult_was_ts) lt else lt + 1;
++        if (ts_begin < lp.len) {
++            const hi = @min(min_next, lp.len);
++            if (hi > ts_begin) @memset(lp[ts_begin..hi], neg_inf);
++        }
++    }
++
++    // Probability rule: if sum of timestamp probs > max text token prob, suppress all non-timestamp tokens.
++    // Re-normalize over valid tokens first so suppressed entries don't skew mass.
++    if (ts_begin < lp.len) {
++        var max_text: f32 = neg_inf;
++        for (lp[0..ts_begin]) |v| {
++            if (v > max_text) max_text = v;
++        }
++        var max_ts: f32 = neg_inf;
++        for (lp[ts_begin..]) |v| {
++            if (v > max_ts) max_ts = v;
++        }
++        if (max_ts > -1e20) {
++            var sum_exp: f64 = 0.0;
++            for (lp[ts_begin..]) |v| {
++                if (v > -1e20) sum_exp += @exp(@as(f64, v - max_ts));
++            }
++            const ts_logprob: f32 = max_ts + @as(f32, @floatCast(@log(sum_exp)));
++            if (ts_logprob > max_text) {
++                @memset(lp[0..ts_begin], neg_inf);
++            }
++        }
++    }
++}
++
++const Beam = struct {
++    tokens: std.ArrayList(u32) = .empty,
++    score: f64 = 0.0,
++
++    fn deinit(b: *Beam, a: Allocator) void {
++        b.tokens.deinit(a);
++    }
++};
++
++const Candidate = struct {
++    beam_idx: u32,
++    token: u32,
++    score: f64,
++};
++
++const ChunkOut = struct {
++    tokens: []u32,
++    avg_logprob: f64,
++    next_seek_samples: usize,
++    encode_seconds: f64,
++    decode_seconds: f64,
++};
++
++/// Transcribes an arbitrary-length 16 kHz mono float32 clip using Whisper or Edda-Duo.
++pub fn transcribe(e: *eng.Engine, io: std.Io, out_gpa: Allocator, req: *const api.TranscribeRequest) !api.TranscribeResult {
++    try e.ctx.makeCurrent();
++
++    const gen = e.cfg.gen;
++    const lang_name = cfg.normalizeLangCode(req.language orelse gen.default_language);
++    const lang_tok = gen.languageToken(lang_name) orelse return error.InvalidRequest;
++    const task_tok = if (req.task == .translate) gen.translate_token_id else gen.transcribe_token_id;
++    const num_beams: u32 = req.num_beams orelse gen.default_beams;
++    if (num_beams < 1 or num_beams > e.max_beams) return error.InvalidRequest;
++    const ensemble_w: f32 = req.ensemble_weight orelse e.cfg.ensemble_weight;
++
++    var scratch_arena = std.heap.ArenaAllocator.init(e.gpa);
++    defer scratch_arena.deinit();
++    const sa = scratch_arena.allocator();
++
++    const duration: f64 = @as(f64, @floatFromInt(req.pcm.len)) / @as(f64, @floatFromInt(mel.sample_rate));
++    var all_tokens: std.ArrayList(u32) = .empty;
++    errdefer all_tokens.deinit(out_gpa);
++    var segments: std.ArrayList(api.TranscribeSegment) = .empty;
++    errdefer {
++        for (segments.items) |seg| out_gpa.free(seg.tokens);
++        segments.deinit(out_gpa);
++    }
++
++    var total_enc_s: f64 = 0.0;
++    var total_dec_s: f64 = 0.0;
++    var seek_samples: usize = 0;
++    var seg_id: u32 = 0;
++
++    // Handle empty audio gracefully
++    if (req.pcm.len == 0) {
++        return .{
++            .tokens = try all_tokens.toOwnedSlice(out_gpa),
++            .segments = try segments.toOwnedSlice(out_gpa),
++            .language = lang_name,
++            .duration = 0.0,
++            .num_beams = num_beams,
++        };
++    }
++
++    while (seek_samples < req.pcm.len) {
++        const end_samples = @min(seek_samples + mel.chunk_samples, req.pcm.len);
++        const chunk_pcm = req.pcm[seek_samples..end_samples];
++        const chunk_dur = @as(f64, @floatFromInt(chunk_pcm.len)) / @as(f64, @floatFromInt(mel.sample_rate));
++        const seek_frames: u32 = @intCast(seek_samples / mel.hop_length);
++        const chunk_offset_s: f64 = @as(f64, @floatFromInt(seek_samples)) / @as(f64, @floatFromInt(mel.sample_rate));
++
++        const chunk = try decodeChunk(
++            e,
++            io,
++            sa,
++            chunk_pcm,
++            lang_tok,
++            task_tok,
++            req.prompt_ids,
++            req.timestamps,
++            num_beams,
++            ensemble_w,
++        );
++        total_enc_s += chunk.encode_seconds;
++        total_dec_s += chunk.decode_seconds;
++
++        if (req.timestamps) {
++            try extractTimestampSegments(
++                out_gpa,
++                chunk.tokens,
++                gen.timestampBegin(),
++                chunk_offset_s,
++                chunk_dur,
++                seek_frames,
++                chunk.avg_logprob,
++                &seg_id,
++                &segments,
++                &all_tokens,
++            );
++        } else {
++            var clean: std.ArrayList(u32) = .empty;
++            errdefer clean.deinit(out_gpa);
++            for (chunk.tokens) |t| {
++                if (t < gen.eos_token_id) {
++                    try clean.append(out_gpa, t);
++                    try all_tokens.append(out_gpa, t);
++                }
++            }
++            if (clean.items.len > 0) {
++                try segments.append(out_gpa, .{
++                    .id = seg_id,
++                    .seek = seek_frames,
++                    .start = chunk_offset_s,
++                    .end = chunk_offset_s + chunk_dur,
++                    .tokens = try clean.toOwnedSlice(out_gpa),
++                    .avg_logprob = chunk.avg_logprob,
++                });
++                seg_id += 1;
++            } else {
++                clean.deinit(out_gpa);
++            }
++        }
++
++        if (end_samples >= req.pcm.len) break;
++        const advance = if (req.timestamps and chunk.next_seek_samples > 0) chunk.next_seek_samples else mel.chunk_samples;
++        seek_samples += @max(advance, mel.sample_rate); // always advance at least 1 s to guarantee progress
++    }
++
++    return .{
++        .tokens = try all_tokens.toOwnedSlice(out_gpa),
++        .segments = try segments.toOwnedSlice(out_gpa),
++        .language = lang_name,
++        .duration = duration,
++        .encode_seconds = total_enc_s,
++        .decode_seconds = total_dec_s,
++        .num_beams = num_beams,
++    };
++}
++
++fn decodeChunk(
++    e: *eng.Engine,
++    io: std.Io,
++    a: Allocator,
++    chunk_pcm: []const f32,
++    lang_tok: u32,
++    task_tok: u32,
++    prompt_ids: []const u32,
++    timestamps: bool,
++    num_beams: u32,
++    ensemble_w: f32,
++) !ChunkOut {
++    const gen = e.cfg.gen;
++    const vocab: usize = e.cfg.primary.vocab_size;
++    const max_pos: usize = e.cfg.primary.max_target_positions;
++    const b_count: usize = num_beams;
++
++    // 1. Encode audio on GPU
++    const t_enc0 = std.Io.Clock.awake.now(io).nanoseconds;
++    const mel_ptr = try e.mel_gpu.compute(&e.k, e.stream, chunk_pcm);
++    try e.primary.encode(&e.k, &e.sc, e.stream, mel_ptr);
++    if (e.secondary) |*sec| {
++        try sec.encode(&e.k, &e.sc, e.stream, mel_ptr);
++    }
++    try e.stream.synchronize();
++    const t_enc1 = std.Io.Clock.awake.now(io).nanoseconds;
++
++    // 2. Build decoder prefix
++    var prefix: std.ArrayList(u32) = .empty;
++    if (prompt_ids.len > 0) {
++        try prefix.append(a, gen.prev_sot_token_id);
++        const start = if (prompt_ids.len > prompt_max_tokens) prompt_ids.len - prompt_max_tokens else 0;
++        try prefix.appendSlice(a, prompt_ids[start..]);
++    }
++    try prefix.append(a, gen.decoder_start_token_id);
++    try prefix.append(a, lang_tok);
++    try prefix.append(a, task_tok);
++    if (!timestamps) try prefix.append(a, gen.no_timestamps_token_id);
++
++    // Token cap matching Edda-Duo: min(440, ceil(dur * 8) + 12) when notimestamps, or full decoder room when timestamps
++    const dur_s = @as(f64, @floatFromInt(chunk_pcm.len)) / @as(f64, @floatFromInt(mel.sample_rate));
++    const room = max_pos -| prefix.items.len;
++    if (room == 0) return error.InvalidRequest;
++    const soft_cap: usize = if (timestamps) room else @min(@as(usize, 440), @as(usize, @intFromFloat(@ceil(dur_s * 8.0))) + 12);
++    const max_new = @min(room, soft_cap);
++
++    const lp_primary = try a.alloc(f32, b_count * vocab);
++    const lp_secondary: ?[]f32 = if (e.secondary != null) try a.alloc(f32, b_count * vocab) else null;
++
++    const t_dec0 = std.Io.Clock.awake.now(io).nanoseconds;
++
++    // 3. Prefill prefix (B = 1)
++    try e.primary.decodeForward(&e.k, &e.sc, e.stream, prefix.items, 1, prefix.items.len, 0, lp_primary[0..vocab]);
++    if (e.secondary) |*sec| {
++        try sec.decodeForward(&e.k, &e.sc, e.stream, prefix.items, 1, prefix.items.len, 0, lp_secondary.?[0..vocab]);
++        mixLogProbs(lp_primary[0..vocab], lp_secondary.?[0..vocab], ensemble_w);
++    }
++    applyLogitsProcessors(lp_primary[0..vocab], gen, &.{}, timestamps);
++
++    var best_tokens: []u32 = &.{};
++    var best_score: f64 = 0.0;
++
++    if (b_count == 1) {
++        // Fast greedy path
++        var out: std.ArrayList(u32) = .empty;
++        var sum_lp: f64 = 0.0;
++        var cur_tok = argmax(lp_primary[0..vocab]);
++        var cur_lp = lp_primary[cur_tok];
++        var pos = prefix.items.len;
++        while (out.items.len < max_new) {
++            if (cur_tok == gen.eos_token_id) break;
++            try out.append(a, cur_tok);
++            sum_lp += cur_lp;
++            if (out.items.len >= max_new or pos >= max_pos) break;
++
++            const step_tok = [_]u32{cur_tok};
++            try e.primary.decodeForward(&e.k, &e.sc, e.stream, &step_tok, 1, 1, pos, lp_primary[0..vocab]);
++            if (e.secondary) |*sec| {
++                try sec.decodeForward(&e.k, &e.sc, e.stream, &step_tok, 1, 1, pos, lp_secondary.?[0..vocab]);
++                mixLogProbs(lp_primary[0..vocab], lp_secondary.?[0..vocab], ensemble_w);
++            }
++            applyLogitsProcessors(lp_primary[0..vocab], gen, out.items, timestamps);
++            cur_tok = argmax(lp_primary[0..vocab]);
++            cur_lp = lp_primary[cur_tok];
++            pos += 1;
++        }
++        best_tokens = out.items;
++        best_score = if (out.items.len > 0) sum_lp / @as(f64, @floatFromInt(out.items.len)) else 0.0;
++    } else {
++        // Exact beam search (matching HF BeamSearchScorer + Edda-Duo JointLogits)
++        var beams = try a.alloc(Beam, b_count);
++        for (beams) |*bm| bm.* = .{};
++        var finished: std.ArrayList(Beam) = .empty;
++
++        // Pick top-B initial tokens from step 0
++        var init_cands: [32]Candidate = undefined;
++        const n_init = topKRow(lp_primary[0..vocab], 0, 0.0, b_count * 2, init_cands[0 .. b_count * 2]);
++        var filled: usize = 0;
++        for (init_cands[0..n_init]) |c| {
++            if (c.token == gen.eos_token_id) {
++                const fb: Beam = .{ .score = c.score };
++                try finished.append(a, fb);
++                continue;
++            }
++            if (filled < b_count) {
++                try beams[filled].tokens.append(a, c.token);
++                beams[filled].score = c.score;
++                filled += 1;
++            }
++        }
++        while (filled < b_count) : (filled += 1) {
++            try beams[filled].tokens.append(a, gen.eos_token_id);
++            beams[filled].score = -1e9;
++        }
++
++        // Broadcast prefix KV cache from beam 0 to all B beams
++        var init_parents: [16]i32 = @splat(0);
++        try e.primary.reorderCache(&e.k, &e.sc, e.stream, init_parents[0..b_count], prefix.items.len);
++        if (e.secondary) |*sec| {
++            try sec.reorderCache(&e.k, &e.sc, e.stream, init_parents[0..b_count], prefix.items.len);
++        }
++
++        var step_tokens: [16]u32 = undefined;
++        var parents: [16]i32 = undefined;
++        var pos = prefix.items.len;
++        var step: usize = 1;
++        while (step < max_new and pos < max_pos) : ({
++            step += 1;
++            pos += 1;
++        }) {
++            for (0..b_count) |b| step_tokens[b] = beams[b].tokens.items[beams[b].tokens.items.len - 1];
++            try e.primary.decodeForward(&e.k, &e.sc, e.stream, step_tokens[0..b_count], b_count, 1, pos, lp_primary);
++            if (e.secondary) |*sec| {
++                try sec.decodeForward(&e.k, &e.sc, e.stream, step_tokens[0..b_count], b_count, 1, pos, lp_secondary.?);
++                mixLogProbs(lp_primary, lp_secondary.?, ensemble_w);
++            }
++
++            // Collect top 2*B candidates across all B beams
++            var top_cands: [32]Candidate = undefined;
++            var n_top: usize = 0;
++            const k_keep = b_count * 2;
++            for (0..b_count) |b| {
++                const row = lp_primary[b * vocab ..][0..vocab];
++                applyLogitsProcessors(row, gen, beams[b].tokens.items, timestamps);
++                var row_cands: [32]Candidate = undefined;
++                const rc = topKRow(row, @intCast(b), beams[b].score, k_keep, row_cands[0..k_keep]);
++                for (row_cands[0..rc]) |cand| {
++                    insertTopCandidate(top_cands[0..k_keep], &n_top, cand);
++                }
++            }
++
++            // Select next B active beams and record EOS hypotheses (rank < B, matching HF BeamSearchScorer)
++            var next_beams = try a.alloc(Beam, b_count);
++            for (next_beams) |*bm| bm.* = .{};
++            var next_n: usize = 0;
++            for (top_cands[0..n_top], 0..) |cand, rank| {
++                if (cand.token == gen.eos_token_id) {
++                    if (rank < b_count) {
++                        var fb: Beam = .{ .score = cand.score };
++                        try fb.tokens.appendSlice(a, beams[cand.beam_idx].tokens.items);
++                        try finished.append(a, fb);
++                    }
++                    continue;
++                }
++                if (next_n < b_count) {
++                    try next_beams[next_n].tokens.appendSlice(a, beams[cand.beam_idx].tokens.items);
++                    try next_beams[next_n].tokens.append(a, cand.token);
++                    next_beams[next_n].score = cand.score;
++                    parents[next_n] = @intCast(cand.beam_idx);
++                    next_n += 1;
++                }
++                if (next_n == b_count and rank + 1 >= b_count) break;
++            }
++            if (next_n == 0) break;
++            while (next_n < b_count) : (next_n += 1) {
++                next_beams[next_n].score = -1e9;
++                try next_beams[next_n].tokens.appendSlice(a, next_beams[0].tokens.items);
++                parents[next_n] = parents[0];
++            }
++            beams = next_beams;
++
++            // Early stopping (HF length_penalty = 1.0): once B hypotheses finished and worst finished >= best active normalized
++            if (finished.items.len >= b_count) {
++                var worst_fin: f64 = std.math.inf(f64);
++                // Keep top B finished scores
++                sortBeamsDesc(finished.items);
++                worst_fin = normScore(finished.items[b_count - 1]);
++                const best_possible = beams[0].score / @as(f64, @floatFromInt(beams[0].tokens.items.len + 1));
++                if (worst_fin >= best_possible) break;
++            }
++
++            if (step + 1 < max_new and pos + 1 < max_pos) {
++                try e.primary.reorderCache(&e.k, &e.sc, e.stream, parents[0..b_count], pos + 1);
++                if (e.secondary) |*sec| {
++                    try sec.reorderCache(&e.k, &e.sc, e.stream, parents[0..b_count], pos + 1);
++                }
++            }
++        }
++
++        if (finished.items.len > 0) {
++            sortBeamsDesc(finished.items);
++            best_tokens = finished.items[0].tokens.items;
++            best_score = normScore(finished.items[0]);
++        } else {
++            best_tokens = beams[0].tokens.items;
++            best_score = normScore(beams[0]);
++        }
++    }
++
++    const t_dec1 = std.Io.Clock.awake.now(io).nanoseconds;
++
++    // Compute timestamp-guided seek advance for >30 s clips
++    const next_seek = computeSeekAdvance(best_tokens, gen.timestampBegin(), chunk_pcm.len);
++
++    return .{
++        .tokens = best_tokens,
++        .avg_logprob = best_score,
++        .next_seek_samples = next_seek,
++        .encode_seconds = @as(f64, @floatFromInt(t_enc1 - t_enc0)) / 1e9,
++        .decode_seconds = @as(f64, @floatFromInt(t_dec1 - t_dec0)) / 1e9,
++    };
++}
++
++fn normScore(b: Beam) f64 {
++    const len: f64 = @floatFromInt(@max(b.tokens.items.len, 1));
++    return b.score / len;
++}
++
++fn sortBeamsDesc(items: []Beam) void {
++    var i: usize = 1;
++    while (i < items.len) : (i += 1) {
++        const key = items[i];
++        const ks = normScore(key);
++        var j: usize = i;
++        while (j > 0 and normScore(items[j - 1]) < ks) : (j -= 1) {
++            items[j] = items[j - 1];
++        }
++        items[j] = key;
++    }
++}
++
++fn mixLogProbs(primary: []f32, secondary: []const f32, w: f32) void {
++    const w1 = 1.0 - w;
++    for (primary, secondary) |*p, s| {
++        p.* = w1 * p.* + w * s;
++    }
++}
++
++fn argmax(row: []const f32) u32 {
++    var best_i: usize = 0;
++    var best_v: f32 = row[0];
++    for (row[1..], 1..) |v, i| {
++        if (v > best_v) {
++            best_v = v;
++            best_i = i;
++        }
++    }
++    return @intCast(best_i);
++}
++
++fn topKRow(row: []const f32, beam_idx: u32, base_score: f64, k: usize, out: []Candidate) usize {
++    var n: usize = 0;
++    for (row, 0..) |v, tok| {
++        if (v <= -1e20) continue;
++        const score = base_score + @as(f64, v);
++        if (n < k or score > out[n - 1].score) {
++            insertTopCandidate(out[0..k], &n, .{ .beam_idx = beam_idx, .token = @intCast(tok), .score = score });
++        }
++    }
++    return n;
++}
++
++fn insertTopCandidate(out: []Candidate, n: *usize, cand: Candidate) void {
++    const cap = out.len;
++    if (n.* == cap and cand.score <= out[cap - 1].score) return;
++    var pos: usize = if (n.* < cap) n.* else cap - 1;
++    if (n.* < cap) n.* += 1;
++    while (pos > 0 and out[pos - 1].score < cand.score) : (pos -= 1) {
++        out[pos] = out[pos - 1];
++    }
++    out[pos] = cand;
++}
++
++fn computeSeekAdvance(tokens: []const u32, ts_begin: u32, chunk_len_samples: usize) usize {
++    if (tokens.len == 0) return chunk_len_samples;
++    var last_ts: ?u32 = null;
++    var ts_count: usize = 0;
++    for (tokens) |t| {
++        if (t >= ts_begin) {
++            last_ts = t - ts_begin;
++            ts_count += 1;
++        }
++    }
++    // Single ending timestamp (last token is timestamp and penultimate wasn't): advance to that timestamp
++    const last_is_ts = tokens[tokens.len - 1] >= ts_begin;
++    const penult_is_ts = tokens.len >= 2 and tokens[tokens.len - 2] >= ts_begin;
++    if (ts_count >= 2 and last_ts != null) {
++        // 1 timestamp unit = 0.02 s = 320 samples at 16 kHz
++        const ts_samples: usize = @as(usize, last_ts.?) * 320;
++        if (!last_is_ts or penult_is_ts) {
++            if (ts_samples > 0 and ts_samples < chunk_len_samples) return ts_samples;
++        } else if (ts_samples > 0 and ts_samples < mel.chunk_samples) {
++            return ts_samples;
++        }
++    }
++    return chunk_len_samples;
++}
++
++fn extractTimestampSegments(
++    out_gpa: Allocator,
++    tokens: []const u32,
++    ts_begin: u32,
++    offset_s: f64,
++    chunk_dur: f64,
++    seek_frames: u32,
++    avg_logprob: f64,
++    seg_id: *u32,
++    segments: *std.ArrayList(api.TranscribeSegment),
++    all_tokens: *std.ArrayList(u32),
++) !void {
++    var cur_start: ?f64 = null;
++    var cur_toks: std.ArrayList(u32) = .empty;
++    defer cur_toks.deinit(out_gpa);
++
++    for (tokens) |t| {
++        if (t >= ts_begin) {
++            const ts_s = @as(f64, @floatFromInt(t - ts_begin)) * 0.02;
++            if (cur_start == null) {
++                cur_start = ts_s;
++            } else if (cur_toks.items.len > 0) {
++                try segments.append(out_gpa, .{
++                    .id = seg_id.*,
++                    .seek = seek_frames,
++                    .start = offset_s + cur_start.?,
++                    .end = offset_s + @max(ts_s, cur_start.?),
++                    .tokens = try cur_toks.toOwnedSlice(out_gpa),
++                    .avg_logprob = avg_logprob,
++                });
++                seg_id.* += 1;
++                cur_start = null;
++            } else {
++                cur_start = ts_s;
++            }
++        } else if (t < 50257) {
++            try cur_toks.append(out_gpa, t);
++            try all_tokens.append(out_gpa, t);
++        }
++    }
++    if (cur_toks.items.len > 0) {
++        const s = cur_start orelse 0.0;
++        try segments.append(out_gpa, .{
++            .id = seg_id.*,
++            .seek = seek_frames,
++            .start = offset_s + s,
++            .end = offset_s + @max(chunk_dur, s),
++            .tokens = try cur_toks.toOwnedSlice(out_gpa),
++            .avg_logprob = avg_logprob,
++        });
++        seg_id.* += 1;
++    }
++}
++
++test "applyLogitsProcessors: enforces initial timestamp, monotonicity, and suppress_tokens" {
++    const a = std.testing.allocator;
++    const lp = try a.alloc(f32, 51866);
++    defer a.free(lp);
++
++    var sup = [_]u32{ 1, 220 };
++    var bsup = [_]u32{ 220, 50257 };
++    const gen: cfg.GenerationConfig = .{
++        .suppress_tokens = &sup,
++        .begin_suppress_tokens = &bsup,
++    };
++
++    // Step 0 with timestamps: only 50365..50415 allowed
++    @memset(lp, -5.0);
++    applyLogitsProcessors(lp, gen, &.{}, true);
++    try std.testing.expect(lp[100] == neg_inf);
++    try std.testing.expect(lp[50364] == neg_inf);
++    try std.testing.expect(lp[50365] > -10.0);
++    try std.testing.expect(lp[50415] > -10.0);
++    try std.testing.expect(lp[50416] == neg_inf);
++
++    // Step 1 right after initial timestamp 50365: timestamps suppressed, begin_suppress suppressed
++    @memset(lp, -5.0);
++    applyLogitsProcessors(lp, gen, &.{50365}, true);
++    try std.testing.expect(lp[50365] == neg_inf);
++    try std.testing.expect(lp[220] == neg_inf);
++    try std.testing.expect(lp[50257] == neg_inf);
++    try std.testing.expect(lp[500] > -10.0);
++
++    // After text + closing timestamp 50500: only EOS or timestamp >= 50500 allowed
++    @memset(lp, -10.0);
++    lp[50257] = -1.0;
++    lp[50500] = -2.0;
++    applyLogitsProcessors(lp, gen, &.{ 50365, 500, 50500 }, true);
++    try std.testing.expect(lp[500] == neg_inf);
++    try std.testing.expect(lp[50499] == neg_inf);
++    try std.testing.expect(lp[50500] > -10.0);
++    try std.testing.expect(lp[50257] > -10.0);
++}
+diff --git a/zig/src/families/whisper/engine.zig b/zig/src/families/whisper/engine.zig
+new file mode 100644
+index 0000000..b1f1de4
+--- /dev/null
++++ b/zig/src/families/whisper/engine.zig
+@@ -0,0 +1,526 @@
++//! Whisper / Edda-Duo CUDA inference engine: GPU log-mel, encoder, precomputed cross-KV, batched beam decoder.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const cfg = @import("config.zig");
++const mel = @import("mel.zig");
++const weights = @import("weights.zig");
++const kernels = @import("kernels.zig");
++const Allocator = std.mem.Allocator;
++
++pub const default_max_beams: u32 = 8;
++
++/// GPU buffers for Whisper 128-bin log-mel extraction (shared across primary + secondary models).
++pub const MelGpu = struct {
++    n_mels: usize,
++    window: cuda.DeviceBuffer, // [400] f32
++    filterbank: cuda.DeviceBuffer, // [n_mels, 201] f32
++    cos_tab: cuda.DeviceBuffer, // [400] f32
++    sin_tab: cuda.DeviceBuffer, // [400] f32
++    pcm: cuda.DeviceBuffer, // [480000] f32
++    mel_f32: cuda.DeviceBuffer, // [n_mels, 3000] f32
++    frame_max: cuda.DeviceBuffer, // [3000] f32
++    global_max: cuda.DeviceBuffer, // [1] f32
++    mel_f16: cuda.DeviceBuffer, // [n_mels, 3000] f16
++    host_pad: []f32, // [480000] f32 host staging buffer
++
++    pub fn init(gpa: Allocator, d: *const cuda.Driver, n_mels: usize) !MelGpu {
++        const win = mel.hannWindow();
++        const fb = try mel.slaneyFilterbank(gpa, n_mels);
++        defer gpa.free(fb);
++        const tabs = mel.dftTables();
++
++        var window_buf = try cuda.DeviceBuffer.alloc(d, win.len * 4);
++        errdefer window_buf.free();
++        try window_buf.upload(0, std.mem.sliceAsBytes(&win));
++
++        var fb_buf = try cuda.DeviceBuffer.alloc(d, fb.len * 4);
++        errdefer fb_buf.free();
++        try fb_buf.upload(0, std.mem.sliceAsBytes(fb));
++
++        var cos_buf = try cuda.DeviceBuffer.alloc(d, tabs.cos.len * 4);
++        errdefer cos_buf.free();
++        try cos_buf.upload(0, std.mem.sliceAsBytes(&tabs.cos));
++
++        var sin_buf = try cuda.DeviceBuffer.alloc(d, tabs.sin.len * 4);
++        errdefer sin_buf.free();
++        try sin_buf.upload(0, std.mem.sliceAsBytes(&tabs.sin));
++
++        var pcm_buf = try cuda.DeviceBuffer.alloc(d, mel.chunk_samples * 4);
++        errdefer pcm_buf.free();
++        var mel_f32_buf = try cuda.DeviceBuffer.alloc(d, n_mels * mel.chunk_frames * 4);
++        errdefer mel_f32_buf.free();
++        var fmax_buf = try cuda.DeviceBuffer.alloc(d, mel.chunk_frames * 4);
++        errdefer fmax_buf.free();
++        var gmax_buf = try cuda.DeviceBuffer.alloc(d, 256);
++        errdefer gmax_buf.free();
++        var mel_f16_buf = try cuda.DeviceBuffer.alloc(d, n_mels * mel.chunk_frames * 2);
++        errdefer mel_f16_buf.free();
++
++        const host_pad = try gpa.alloc(f32, mel.chunk_samples);
++        errdefer gpa.free(host_pad);
++
++        return .{
++            .n_mels = n_mels,
++            .window = window_buf,
++            .filterbank = fb_buf,
++            .cos_tab = cos_buf,
++            .sin_tab = sin_buf,
++            .pcm = pcm_buf,
++            .mel_f32 = mel_f32_buf,
++            .frame_max = fmax_buf,
++            .global_max = gmax_buf,
++            .mel_f16 = mel_f16_buf,
++            .host_pad = host_pad,
++        };
++    }
++
++    pub fn deinit(m: *MelGpu, gpa: Allocator) void {
++        gpa.free(m.host_pad);
++        m.mel_f16.free();
++        m.global_max.free();
++        m.frame_max.free();
++        m.mel_f32.free();
++        m.pcm.free();
++        m.sin_tab.free();
++        m.cos_tab.free();
++        m.filterbank.free();
++        m.window.free();
++    }
++
++    /// Computes normalized FP16 log-mel [n_mels, 3000] on GPU for a <=30 s PCM slice (zero-padded to 30 s).
++    pub fn compute(m: *MelGpu, k: *const kernels.Kernels, s: cuda.Stream, samples: []const f32) !u64 {
++        const copy_n = @min(samples.len, mel.chunk_samples);
++        @memcpy(m.host_pad[0..copy_n], samples[0..copy_n]);
++        if (copy_n < mel.chunk_samples) @memset(m.host_pad[copy_n..], 0.0);
++        try m.pcm.uploadAsync(0, std.mem.sliceAsBytes(m.host_pad), s.handle);
++        try k.melStft(s, m.pcm.ptr, m.window.ptr, m.filterbank.ptr, m.cos_tab.ptr, m.sin_tab.ptr, m.mel_f32.ptr, m.frame_max.ptr, mel.chunk_samples, mel.chunk_frames, m.n_mels);
++        try k.melReduceMax(s, m.frame_max.ptr, m.global_max.ptr, mel.chunk_frames);
++        try k.melNormalizeF16(s, m.mel_f32.ptr, m.global_max.ptr, m.mel_f16.ptr, m.n_mels * mel.chunk_frames);
++        return m.mel_f16.ptr;
++    }
++};
++
++/// Shared encoder + decoder scratch buffers (reused across primary and secondary models in Edda-Duo).
++pub const Scratch = struct {
++    // Encoder scratch
++    im2col: cuda.DeviceBuffer, // max(3000 * mels * 3, 1500 * D * 3) f16
++    conv1_out: cuda.DeviceBuffer, // [3000, D] f16
++    enc_h: cuda.DeviceBuffer, // [1500, D] f16
++    enc_norm: cuda.DeviceBuffer, // [1500, D] f16
++    enc_q: cuda.DeviceBuffer, // [1500, D] f16
++    enc_k: cuda.DeviceBuffer, // [1500, D] f16
++    enc_v: cuda.DeviceBuffer, // [1500, D] f16
++    enc_ff: cuda.DeviceBuffer, // [1500, enc_ffn_dim] f16
++
++    // Decoder scratch (max_rows = max(max_target_positions, max_beams))
++    dec_tokens: cuda.DeviceBuffer, // [max_rows] u32
++    dec_parents: cuda.DeviceBuffer, // [max_beams] i32
++    dec_h: cuda.DeviceBuffer, // [max_rows, D] f16
++    dec_norm: cuda.DeviceBuffer, // [max_rows, D] f16
++    dec_q: cuda.DeviceBuffer, // [max_rows, D] f16
++    dec_k: cuda.DeviceBuffer, // [max_rows, D] f16
++    dec_v: cuda.DeviceBuffer, // [max_rows, D] f16
++    dec_attn: cuda.DeviceBuffer, // [max_rows, D] f16
++    dec_ff: cuda.DeviceBuffer, // [max_rows, dec_ffn_dim] f16
++    logits_f32: cuda.DeviceBuffer, // [max_beams, vocab_size] f32
++
++    pub fn init(d: *const cuda.Driver, m: cfg.ModelConfig, max_beams: u32) !Scratch {
++        const dm: usize = m.d_model;
++        const t_enc: usize = m.max_source_positions; // 1500
++        const t_mel: usize = mel.chunk_frames; // 3000
++        const max_rows: usize = @max(@as(usize, m.max_target_positions), @as(usize, max_beams));
++        const im2col_elems = @max(t_mel * m.num_mel_bins * 3, t_enc * dm * 3);
++
++        var im2col = try cuda.DeviceBuffer.alloc(d, im2col_elems * 2);
++        errdefer im2col.free();
++        var conv1_out = try cuda.DeviceBuffer.alloc(d, t_mel * dm * 2);
++        errdefer conv1_out.free();
++        var enc_h = try cuda.DeviceBuffer.alloc(d, t_enc * dm * 2);
++        errdefer enc_h.free();
++        var enc_norm = try cuda.DeviceBuffer.alloc(d, t_enc * dm * 2);
++        errdefer enc_norm.free();
++        var enc_q = try cuda.DeviceBuffer.alloc(d, t_enc * dm * 2);
++        errdefer enc_q.free();
++        var enc_k = try cuda.DeviceBuffer.alloc(d, t_enc * dm * 2);
++        errdefer enc_k.free();
++        var enc_v = try cuda.DeviceBuffer.alloc(d, t_enc * dm * 2);
++        errdefer enc_v.free();
++        var enc_ff = try cuda.DeviceBuffer.alloc(d, t_enc * m.encoder_ffn_dim * 2);
++        errdefer enc_ff.free();
++
++        var dec_tokens = try cuda.DeviceBuffer.alloc(d, max_rows * 4);
++        errdefer dec_tokens.free();
++        var dec_parents = try cuda.DeviceBuffer.alloc(d, @max(@as(usize, max_beams) * 4, 256));
++        errdefer dec_parents.free();
++        var dec_h = try cuda.DeviceBuffer.alloc(d, max_rows * dm * 2);
++        errdefer dec_h.free();
++        var dec_norm = try cuda.DeviceBuffer.alloc(d, max_rows * dm * 2);
++        errdefer dec_norm.free();
++        var dec_q = try cuda.DeviceBuffer.alloc(d, max_rows * dm * 2);
++        errdefer dec_q.free();
++        var dec_k = try cuda.DeviceBuffer.alloc(d, max_rows * dm * 2);
++        errdefer dec_k.free();
++        var dec_v = try cuda.DeviceBuffer.alloc(d, max_rows * dm * 2);
++        errdefer dec_v.free();
++        var dec_attn = try cuda.DeviceBuffer.alloc(d, max_rows * dm * 2);
++        errdefer dec_attn.free();
++        var dec_ff = try cuda.DeviceBuffer.alloc(d, max_rows * m.decoder_ffn_dim * 2);
++        errdefer dec_ff.free();
++        var logits_f32 = try cuda.DeviceBuffer.alloc(d, @as(usize, max_beams) * m.vocab_size * 4);
++        errdefer logits_f32.free();
++
++        return .{
++            .im2col = im2col,
++            .conv1_out = conv1_out,
++            .enc_h = enc_h,
++            .enc_norm = enc_norm,
++            .enc_q = enc_q,
++            .enc_k = enc_k,
++            .enc_v = enc_v,
++            .enc_ff = enc_ff,
++            .dec_tokens = dec_tokens,
++            .dec_parents = dec_parents,
++            .dec_h = dec_h,
++            .dec_norm = dec_norm,
++            .dec_q = dec_q,
++            .dec_k = dec_k,
++            .dec_v = dec_v,
++            .dec_attn = dec_attn,
++            .dec_ff = dec_ff,
++            .logits_f32 = logits_f32,
++        };
++    }
++
++    pub fn deinit(sc: *Scratch) void {
++        sc.logits_f32.free();
++        sc.dec_ff.free();
++        sc.dec_attn.free();
++        sc.dec_v.free();
++        sc.dec_k.free();
++        sc.dec_q.free();
++        sc.dec_norm.free();
++        sc.dec_h.free();
++        sc.dec_parents.free();
++        sc.dec_tokens.free();
++        sc.enc_ff.free();
++        sc.enc_v.free();
++        sc.enc_k.free();
++        sc.enc_q.free();
++        sc.enc_norm.free();
++        sc.enc_h.free();
++        sc.conv1_out.free();
++        sc.im2col.free();
++    }
++
++    pub fn bytes(m: cfg.ModelConfig, max_beams: u32) u64 {
++        const dm: u64 = m.d_model;
++        const t_enc: u64 = m.max_source_positions;
++        const t_mel: u64 = mel.chunk_frames;
++        const max_rows: u64 = @max(@as(u64, m.max_target_positions), @as(u64, max_beams));
++        const enc = (@max(t_mel * m.num_mel_bins * 3, t_enc * dm * 3) + t_mel * dm + 5 * t_enc * dm + t_enc * m.encoder_ffn_dim) * 2;
++        const dec = (6 * max_rows * dm + max_rows * m.decoder_ffn_dim) * 2 + @as(u64, max_beams) * m.vocab_size * 4;
++        return enc + dec + kernels.workspace_bytes + 16 * 1024 * 1024;
++    }
++};
++
++/// One loaded Whisper encoder-decoder instance with its weights, precomputed cross-KV, and double-buffered self-KV.
++pub const ModelRunner = struct {
++    w: weights.ModelWeights,
++    max_beams: u32,
++    // Precomputed encoder cross-attention KV: [decoder_layers, max_source_positions, d_model] f16
++    cross_k: cuda.DeviceBuffer,
++    cross_v: cuda.DeviceBuffer,
++    // Double-buffered decoder self-attention KV: [decoder_layers, max_beams, max_target_positions, d_model] f16
++    self_k: [2]cuda.DeviceBuffer,
++    self_v: [2]cuda.DeviceBuffer,
++    active_kv: u1 = 0,
++
++    pub fn init(gpa: Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, m: cfg.ModelConfig, prefix: []const u8, max_beams: u32) !ModelRunner {
++        var w = try weights.ModelWeights.load(gpa, d, ck, m, prefix);
++        errdefer w.deinit();
++
++        const cross_bytes = @as(usize, m.decoder_layers) * m.max_source_positions * m.d_model * 2;
++        const self_bytes = @as(usize, m.decoder_layers) * max_beams * m.max_target_positions * m.d_model * 2;
++
++        var cross_k = try cuda.DeviceBuffer.alloc(d, cross_bytes);
++        errdefer cross_k.free();
++        var cross_v = try cuda.DeviceBuffer.alloc(d, cross_bytes);
++        errdefer cross_v.free();
++        var sk0 = try cuda.DeviceBuffer.alloc(d, self_bytes);
++        errdefer sk0.free();
++        var sk1 = try cuda.DeviceBuffer.alloc(d, self_bytes);
++        errdefer sk1.free();
++        var sv0 = try cuda.DeviceBuffer.alloc(d, self_bytes);
++        errdefer sv0.free();
++        var sv1 = try cuda.DeviceBuffer.alloc(d, self_bytes);
++        errdefer sv1.free();
++
++        return .{
++            .w = w,
++            .max_beams = max_beams,
++            .cross_k = cross_k,
++            .cross_v = cross_v,
++            .self_k = .{ sk0, sk1 },
++            .self_v = .{ sv0, sv1 },
++        };
++    }
++
++    pub fn deinit(r: *ModelRunner) void {
++        r.self_v[1].free();
++        r.self_v[0].free();
++        r.self_k[1].free();
++        r.self_k[0].free();
++        r.cross_v.free();
++        r.cross_k.free();
++        r.w.deinit();
++    }
++
++    pub fn cacheBytes(m: cfg.ModelConfig, max_beams: u32) u64 {
++        const cross = 2 * @as(u64, m.decoder_layers) * m.max_source_positions * m.d_model * 2;
++        const self = 4 * @as(u64, m.decoder_layers) * max_beams * m.max_target_positions * m.d_model * 2;
++        return cross + self;
++    }
++
++    /// Runs the 32-layer Whisper encoder on `mel_f16` [mels, 3000] and precomputes cross-attention K/V for all decoder layers.
++    pub fn encode(r: *ModelRunner, k: *kernels.Kernels, sc: *Scratch, s: cuda.Stream, mel_f16: u64) !void {
++        const m = r.w.config;
++        const dm: usize = m.d_model;
++        const t_mel: usize = mel.chunk_frames; // 3000
++        const t_enc: usize = m.max_source_positions; // 1500
++        const heads: usize = m.encoder_attention_heads;
++        const eff: usize = m.encoder_ffn_dim;
++
++        // conv1: [mels, 3000] -> im2col [3000, mels*3] -> GEMM+bias+GELU -> [3000, dm]
++        try k.im2colConv1(s, mel_f16, sc.im2col.ptr, m.num_mel_bins, t_mel);
++        try k.linearGeluF16(s, sc.im2col.ptr, r.w.conv1_w, r.w.conv1_b, sc.conv1_out.ptr, t_mel, dm, @as(usize, m.num_mel_bins) * 3);
++
++        // conv2: [3000, dm] -> im2col [1500, dm*3] -> GEMM+bias+GELU -> [1500, dm]
++        try k.im2colConv2(s, sc.conv1_out.ptr, sc.im2col.ptr, dm, t_mel, t_enc);
++        try k.linearGeluF16(s, sc.im2col.ptr, r.w.conv2_w, r.w.conv2_b, sc.enc_h.ptr, t_enc, dm, dm * 3);
++
++        // + learned positional embeddings [1500, dm]
++        try k.addPos(s, sc.enc_h.ptr, r.w.enc_pos, t_enc * dm);
++
++        // Encoder Transformer blocks
++        for (r.w.enc_layers) |layer| {
++            try k.layerNorm(s, sc.enc_h.ptr, layer.ln1_w, layer.ln1_b, sc.enc_norm.ptr, t_enc, dm);
++            try k.linearF16(s, sc.enc_norm.ptr, layer.q_w, layer.q_b, sc.enc_q.ptr, t_enc, dm, dm);
++            try k.linearF16(s, sc.enc_norm.ptr, layer.k_w, null, sc.enc_k.ptr, t_enc, dm, dm);
++            try k.linearF16(s, sc.enc_norm.ptr, layer.v_w, layer.v_b, sc.enc_v.ptr, t_enc, dm, dm);
++            // Reuse enc_norm as attention output buffer before out_proj
++            try k.encAttn(s, sc.enc_q.ptr, sc.enc_k.ptr, sc.enc_v.ptr, sc.enc_norm.ptr, t_enc, heads);
++            // out_proj + residual -> write to enc_q then swap/copy, or accumulate directly into enc_h!
++            // Note: linearResidualF16 reads enc_h as residual and writes dst; pass enc_q as dst then copy?
++            // Even cleaner: dst = enc_q, res = enc_h -> then swap? No, keep enc_h as canonical:
++            // Run out_proj into enc_q, then add enc_q into enc_h (in-place residual add!).
++            try k.linearResidualF16(s, sc.enc_norm.ptr, layer.o_w, layer.o_b, sc.enc_h.ptr, sc.enc_q.ptr, t_enc, dm, dm);
++
++            // FFN block (reading residual from enc_q, writing final updated hidden back to enc_h!)
++            try k.layerNorm(s, sc.enc_q.ptr, layer.ln2_w, layer.ln2_b, sc.enc_norm.ptr, t_enc, dm);
++            try k.linearGeluF16(s, sc.enc_norm.ptr, layer.fc1_w, layer.fc1_b, sc.enc_ff.ptr, t_enc, eff, dm);
++            try k.linearResidualF16(s, sc.enc_ff.ptr, layer.fc2_w, layer.fc2_b, sc.enc_q.ptr, sc.enc_h.ptr, t_enc, dm, eff);
++        }
++
++        // Final encoder LayerNorm -> enc_norm holds final encoder_hidden_states [1500, dm]
++        try k.layerNorm(s, sc.enc_h.ptr, r.w.enc_ln_w, r.w.enc_ln_b, sc.enc_norm.ptr, t_enc, dm);
++
++        // Precompute cross-attention K and V for every decoder layer once per 30 s chunk!
++        const cross_layer_bytes = @as(u64, t_enc) * dm * 2;
++        for (r.w.dec_layers, 0..) |layer, idx| {
++            const off = @as(u64, idx) * cross_layer_bytes;
++            try k.linearF16(s, sc.enc_norm.ptr, layer.cross_k_w, null, r.cross_k.ptr + off, t_enc, dm, dm);
++            try k.linearF16(s, sc.enc_norm.ptr, layer.cross_v_w, layer.cross_v_b, r.cross_v.ptr + off, t_enc, dm, dm);
++        }
++        r.active_kv = 0;
++    }
++
++    /// Runs the decoder for `b` beams x `t_q` tokens starting at `pos_offset`, writing exact FP32 log-probs
++    /// for the LAST token of each beam into `out_lp_host` (`[b * vocab_size]`).
++    pub fn decodeForward(
++        r: *ModelRunner,
++        k: *kernels.Kernels,
++        sc: *Scratch,
++        s: cuda.Stream,
++        tokens: []const u32,
++        b: usize,
++        t_q: usize,
++        pos_offset: usize,
++        out_lp_host: []f32,
++    ) !void {
++        const m = r.w.config;
++        const dm: usize = m.d_model;
++        const heads: usize = m.decoder_attention_heads;
++        const dff: usize = m.decoder_ffn_dim;
++        const rows = b * t_q;
++        const max_pos: usize = m.max_target_positions;
++        const t_enc: usize = m.max_source_positions;
++        const emb_scale: f32 = if (m.scale_embedding) @sqrt(@as(f32, @floatFromInt(dm))) else 1.0;
++
++        std.debug.assert(tokens.len == rows);
++        std.debug.assert(out_lp_host.len == b * m.vocab_size);
++
++        try sc.dec_tokens.uploadAsync(0, std.mem.sliceAsBytes(tokens), s.handle);
++        try k.decEmbed(s, sc.dec_tokens.ptr, r.w.dec_tok_emb, r.w.dec_pos_emb, sc.dec_h.ptr, b, t_q, pos_offset, dm, emb_scale);
++
++        const self_layer_bytes = @as(u64, r.max_beams) * max_pos * dm * 2;
++        const cross_layer_bytes = @as(u64, t_enc) * dm * 2;
++        const k_base = r.self_k[r.active_kv].ptr;
++        const v_base = r.self_v[r.active_kv].ptr;
++
++        for (r.w.dec_layers, 0..) |layer, idx| {
++            const self_off = @as(u64, idx) * self_layer_bytes;
++            const cross_off = @as(u64, idx) * cross_layer_bytes;
++
++            // 1. Causal self-attention
++            try k.layerNorm(s, sc.dec_h.ptr, layer.ln1_w, layer.ln1_b, sc.dec_norm.ptr, rows, dm);
++            try k.linearF16(s, sc.dec_norm.ptr, layer.self_q_w, layer.self_q_b, sc.dec_q.ptr, rows, dm, dm);
++            try k.linearF16(s, sc.dec_norm.ptr, layer.self_k_w, null, sc.dec_k.ptr, rows, dm, dm);
++            try k.linearF16(s, sc.dec_norm.ptr, layer.self_v_w, layer.self_v_b, sc.dec_v.ptr, rows, dm, dm);
++            try k.decKvStore(s, sc.dec_k.ptr, sc.dec_v.ptr, k_base + self_off, v_base + self_off, b, t_q, pos_offset, max_pos, dm);
++            try k.decSelfAttn(s, sc.dec_q.ptr, k_base + self_off, v_base + self_off, sc.dec_attn.ptr, b, t_q, pos_offset, max_pos, heads);
++            try k.linearResidualF16(s, sc.dec_attn.ptr, layer.self_o_w, layer.self_o_b, sc.dec_h.ptr, sc.dec_q.ptr, rows, dm, dm);
++
++            // 2. Encoder cross-attention (reads residual from dec_q, writes updated hidden to dec_h)
++            try k.layerNorm(s, sc.dec_q.ptr, layer.ln2_w, layer.ln2_b, sc.dec_norm.ptr, rows, dm);
++            try k.linearF16(s, sc.dec_norm.ptr, layer.cross_q_w, layer.cross_q_b, sc.dec_attn.ptr, rows, dm, dm);
++            try k.decCrossAttn(s, sc.dec_attn.ptr, r.cross_k.ptr + cross_off, r.cross_v.ptr + cross_off, sc.dec_k.ptr, b, t_q, t_enc, heads);
++            try k.linearResidualF16(s, sc.dec_k.ptr, layer.cross_o_w, layer.cross_o_b, sc.dec_q.ptr, sc.dec_h.ptr, rows, dm, dm);
++
++            // 3. FFN (reads residual from dec_h, writes updated hidden to dec_q, then we keep dec_h!)
++            try k.layerNorm(s, sc.dec_h.ptr, layer.ln3_w, layer.ln3_b, sc.dec_norm.ptr, rows, dm);
++            try k.linearGeluF16(s, sc.dec_norm.ptr, layer.fc1_w, layer.fc1_b, sc.dec_ff.ptr, rows, dff, dm);
++            try k.linearResidualF16(s, sc.dec_ff.ptr, layer.fc2_w, layer.fc2_b, sc.dec_h.ptr, sc.dec_q.ptr, rows, dm, dff);
++            // Copy dec_q -> dec_h by swapping? Easier: just use dec_q/dec_h PingPong or copy via pointer swap!
++            std.mem.swap(cuda.DeviceBuffer, &sc.dec_h, &sc.dec_q);
++        }
++
++        // Final decoder LayerNorm on the last token of each beam
++        // Note: when t_q == 1, all `b` rows are contiguous at dec_h[0..b].
++        // When t_q > 1 (prefix prefill), b == 1 and the last token is at row (t_q - 1)!
++        const last_row_off: u64 = if (t_q > 1) @as(u64, t_q - 1) * dm * 2 else 0;
++        std.debug.assert(t_q == 1 or b == 1);
++        try k.layerNorm(s, sc.dec_h.ptr + last_row_off, r.w.dec_ln_w, r.w.dec_ln_b, sc.dec_norm.ptr, b, dm);
++
++        // Tied lm_head: [b, dm] * [vocab_size, dm]^T -> FP32 [b, vocab_size]
++        try k.linearF32(s, sc.dec_norm.ptr, r.w.dec_tok_emb, sc.logits_f32.ptr, b, m.vocab_size, dm);
++        try k.logSoftmaxF32(s, sc.logits_f32.ptr, b, m.vocab_size);
++
++        try sc.logits_f32.downloadAsync(0, std.mem.sliceAsBytes(out_lp_host), s.handle);
++        try s.synchronize();
++    }
++
++    /// Reorders self-attention KV cache beams according to `parents[0..b]` for positions `0..seq_len`.
++    pub fn reorderCache(r: *ModelRunner, k: *const kernels.Kernels, sc: *Scratch, s: cuda.Stream, parents: []const i32, seq_len: usize) !void {
++        const b = parents.len;
++        if (b == 0 or seq_len == 0) return;
++        const m = r.w.config;
++        const src = r.active_kv;
++        const dst = src ^ 1;
++        try sc.dec_parents.uploadAsync(0, std.mem.sliceAsBytes(parents), s.handle);
++        try k.reorderKv(
++            s,
++            r.self_k[src].ptr,
++            r.self_v[src].ptr,
++            r.self_k[dst].ptr,
++            r.self_v[dst].ptr,
++            sc.dec_parents.ptr,
++            m.decoder_layers,
++            b,
++            r.max_beams,
++            seq_len,
++            m.max_target_positions,
++            m.d_model,
++        );
++        r.active_kv = dst;
++    }
++};
++
++/// Top-level Whisper / Edda-Duo GPU engine holding driver, context, kernels, mel extractor, and 1 or 2 model runners.
++pub const Engine = struct {
++    gpa: Allocator,
++    driver: cuda.Driver,
++    ctx: cuda.Context,
++    stream: cuda.Stream,
++    cfg: cfg.CheckpointConfig,
++    max_beams: u32,
++    k: kernels.Kernels,
++    mel_gpu: MelGpu,
++    sc: Scratch,
++    primary: ModelRunner,
++    secondary: ?ModelRunner,
++    device_bytes: u64,
++
++    pub const Admit = struct {
++        ptr: *anyopaque,
++        check: *const fn (*anyopaque, *const cuda.Context, u64) anyerror!void,
++    };
++
++    pub fn estimateBytes(c: cfg.CheckpointConfig, max_beams: u32) u64 {
++        var total = c.totalWeightBytes() + Scratch.bytes(c.primary, max_beams) + ModelRunner.cacheBytes(c.primary, max_beams);
++        if (c.secondary) |sec| total += ModelRunner.cacheBytes(sec, max_beams);
++        return total;
++    }
++
++    pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, device: u32, max_beams: u32, admit: ?Admit) !*Engine {
++        var cc = try cfg.CheckpointConfig.load(gpa, io, dir);
++        errdefer cc.deinit();
++
++        const e = try gpa.create(Engine);
++        errdefer gpa.destroy(e);
++        e.gpa = gpa;
++        e.cfg = cc;
++        e.max_beams = max_beams;
++
++        e.driver = try cuda.Driver.open();
++        errdefer e.driver.close();
++        e.ctx = try cuda.Context.init(&e.driver, @intCast(device));
++        errdefer e.ctx.deinit();
++
++        const dev_bytes = estimateBytes(e.cfg, max_beams);
++        if (admit) |a| try a.check(a.ptr, &e.ctx, dev_bytes);
++
++        e.stream = try cuda.Stream.init(&e.driver, true);
++        errdefer e.stream.deinit();
++
++        e.k = try kernels.Kernels.load(gpa, &e.driver);
++        errdefer e.k.unload();
++
++        e.mel_gpu = try MelGpu.init(gpa, &e.driver, e.cfg.primary.num_mel_bins);
++        errdefer e.mel_gpu.deinit(gpa);
++
++        e.sc = try Scratch.init(&e.driver, e.cfg.primary, max_beams);
++        errdefer e.sc.deinit();
++
++        var ck = try core.Checkpoint.openModel(gpa, io, dir);
++        defer ck.close();
++
++        e.primary = try ModelRunner.init(gpa, &e.driver, &ck, e.cfg.primary, if (e.cfg.is_duo) "large." else "", max_beams);
++        errdefer e.primary.deinit();
++
++        e.secondary = null;
++        if (e.cfg.secondary) |sec_cfg| {
++            e.secondary = try ModelRunner.init(gpa, &e.driver, &ck, sec_cfg, "turbo.", max_beams);
++        }
++        errdefer if (e.secondary) |*sr| sr.deinit();
++
++        e.device_bytes = dev_bytes;
++        return e;
++    }
++
++    pub fn close(e: *Engine) void {
++        const gpa = e.gpa;
++        e.ctx.makeCurrent() catch {};
++        e.stream.synchronize() catch {};
++        if (e.secondary) |*sr| sr.deinit();
++        e.primary.deinit();
++        e.sc.deinit();
++        e.mel_gpu.deinit(gpa);
++        e.k.unload();
++        e.stream.deinit();
++        e.ctx.deinit();
++        e.driver.close();
++        e.cfg.deinit();
++        gpa.destroy(e);
++    }
++};
+diff --git a/zig/src/families/whisper/kernels.zig b/zig/src/families/whisper/kernels.zig
+new file mode 100644
+index 0000000..3a1b1c6
+--- /dev/null
++++ b/zig/src/families/whisper/kernels.zig
+@@ -0,0 +1,373 @@
++//! CUDA kernel launches and cached cuBLASLt FP16 GEMM plans for Whisper and Edda-Duo.
++const std = @import("std");
++const cuda = @import("cuda");
++const Allocator = std.mem.Allocator;
++
++const kernel_names = .{
++    "whisper_mel_stft",
++    "whisper_mel_reduce_max",
++    "whisper_mel_normalize_f16",
++    "whisper_im2col_cf_k3s1",
++    "whisper_im2col_rm_k3s2",
++    "whisper_gelu_f16",
++    "whisper_add_bias_gelu_f16",
++    "whisper_add_pos_f16",
++    "whisper_add_residual_f16",
++    "whisper_add_bias_residual_f16",
++    "whisper_add_bias_f16",
++    "whisper_layernorm_f16",
++    "whisper_enc_attn_hd64",
++    "whisper_dec_embed",
++    "whisper_dec_kv_store",
++    "whisper_dec_self_attn_hd64",
++    "whisper_dec_cross_attn_hd64",
++    "whisper_reorder_kv",
++    "whisper_log_softmax_f32",
++};
++
++pub const Fn = enum(u8) {
++    mel_stft,
++    mel_reduce_max,
++    mel_normalize_f16,
++    im2col_cf_k3s1,
++    im2col_rm_k3s2,
++    gelu_f16,
++    add_bias_gelu_f16,
++    add_pos_f16,
++    add_residual_f16,
++    add_bias_residual_f16,
++    add_bias_f16,
++    layernorm_f16,
++    enc_attn_hd64,
++    dec_embed,
++    dec_kv_store,
++    dec_self_attn_hd64,
++    dec_cross_attn_hd64,
++    reorder_kv,
++    log_softmax_f32,
++};
++
++const n_fns = @typeInfo(Fn).@"enum".field_names.len;
++
++const PlanKey = struct {
++    m: u64,
++    n: u64,
++    k: u64,
++    out: cuda.cublaslt.DataType,
++    want_bias: bool,
++};
++
++pub const workspace_bytes: usize = 32 << 20;
++
++pub const Kernels = struct {
++    gpa: Allocator,
++    d: *const cuda.Driver,
++    mod: cuda.Module,
++    fns: [n_fns]cuda.Function,
++    lt: cuda.cublaslt.Library,
++    ws: cuda.DeviceBuffer,
++    plans: std.AutoHashMapUnmanaged(PlanKey, cuda.cublaslt.Linear) = .empty,
++
++    pub fn load(gpa: Allocator, d: *const cuda.Driver) !Kernels {
++        if (!cuda.kernels.available) return error.BuiltWithoutKernels;
++        var mod = try cuda.Module.load(d, cuda.kernels.whisper);
++        errdefer mod.unload();
++        var fns: [n_fns]cuda.Function = undefined;
++        inline for (kernel_names, 0..) |name, idx| {
++            fns[idx] = try mod.function(name);
++        }
++        var lt = try cuda.cublaslt.Library.open();
++        errdefer lt.close();
++        var ws = try cuda.DeviceBuffer.alloc(d, workspace_bytes);
++        errdefer ws.free();
++        return .{
++            .gpa = gpa,
++            .d = d,
++            .mod = mod,
++            .fns = fns,
++            .lt = lt,
++            .ws = ws,
++        };
++    }
++
++    pub fn unload(k: *Kernels) void {
++        var it = k.plans.valueIterator();
++        while (it.next()) |plan| plan.deinit();
++        k.plans.deinit(k.gpa);
++        k.ws.free();
++        k.lt.close();
++        k.mod.unload();
++    }
++
++    fn go(k: *const Kernels, which: Fn, s: cuda.Stream, gx: usize, gy: usize, block: usize, a: *cuda.Args) !void {
++        if (gx == 0 or gy == 0) return;
++        try cuda.launch.launch(k.fns[@backingInt(which)], .{
++            .grid = .{ .x = @intCast(gx), .y = @intCast(gy), .z = 1 },
++            .block = .{ .x = @intCast(block) },
++            .shared = 0,
++        }, s, a);
++    }
++
++    fn getPlan(k: *Kernels, m: usize, n: usize, kdim: usize, out: cuda.cublaslt.DataType, want_bias: bool) !*const cuda.cublaslt.Linear {
++        const key: PlanKey = .{ .m = m, .n = n, .k = kdim, .out = out, .want_bias = want_bias };
++        const gop = try k.plans.getOrPut(k.gpa, key);
++        if (!gop.found_existing) {
++            errdefer _ = k.plans.remove(key);
++            const ep: cuda.cublaslt.Epilogue = if (want_bias and out == .f16) .bias else .none;
++            gop.value_ptr.* = try cuda.cublaslt.Linear.initTyped(&k.lt, m, n, kdim, .f16, out, workspace_bytes, ep);
++        }
++        return gop.value_ptr;
++    }
++
++    /// D[m, n] = X[m, k] * W[n, k]^T (+ bias[n]) in FP16 with FP32 accumulation.
++    pub fn linearF16(k: *Kernels, s: cuda.Stream, x: u64, w: u64, bias: ?u64, dst: u64, m: usize, n: usize, kdim: usize) !void {
++        const plan = try k.getPlan(m, n, kdim, .f16, bias != null);
++        if (bias) |b| {
++            if (plan.epilogue == .bias) {
++                try plan.runBias(x, w, b, dst, k.ws.ptr, workspace_bytes, s.handle);
++                return;
++            }
++            try plan.run(x, w, dst, k.ws.ptr, workspace_bytes, s.handle);
++            try k.addBias(s, dst, b, m, n);
++        } else {
++            try plan.run(x, w, dst, k.ws.ptr, workspace_bytes, s.handle);
++        }
++    }
++
++    /// D[m, n] = X[m, k] * W[n, k]^T in FP32 output (used for tied lm_head logits).
++    pub fn linearF32(k: *Kernels, s: cuda.Stream, x: u64, w: u64, dst: u64, m: usize, n: usize, kdim: usize) !void {
++        const plan = try k.getPlan(m, n, kdim, .f32, false);
++        try plan.run(x, w, dst, k.ws.ptr, workspace_bytes, s.handle);
++    }
++
++    /// D[m, n] = gelu(X[m, k] * W[n, k]^T + bias[n]) in FP16.
++    pub fn linearGeluF16(k: *Kernels, s: cuda.Stream, x: u64, w: u64, bias: u64, dst: u64, m: usize, n: usize, kdim: usize) !void {
++        const plan = try k.getPlan(m, n, kdim, .f16, true);
++        if (plan.epilogue == .bias) {
++            try plan.runBias(x, w, bias, dst, k.ws.ptr, workspace_bytes, s.handle);
++            try k.gelu(s, dst, m * n);
++        } else {
++            try plan.run(x, w, dst, k.ws.ptr, workspace_bytes, s.handle);
++            try k.addBiasGelu(s, dst, bias, m, n);
++        }
++    }
++
++    /// D[m, n] = (X[m, k] * W[n, k]^T + bias[n]) + residual[m, n] in FP16.
++    pub fn linearResidualF16(k: *Kernels, s: cuda.Stream, x: u64, w: u64, bias: u64, res: u64, dst: u64, m: usize, n: usize, kdim: usize) !void {
++        const plan = try k.getPlan(m, n, kdim, .f16, true);
++        if (plan.epilogue == .bias) {
++            try plan.runBias(x, w, bias, dst, k.ws.ptr, workspace_bytes, s.handle);
++            try k.addResidual(s, dst, res, m * n);
++        } else {
++            try plan.run(x, w, dst, k.ws.ptr, workspace_bytes, s.handle);
++            try k.addBiasResidual(s, dst, bias, res, m, n);
++        }
++    }
++
++    pub fn melStft(k: *const Kernels, s: cuda.Stream, pcm: u64, window: u64, fb: u64, cos_tab: u64, sin_tab: u64, out_mel: u64, frame_max: u64, n_samples: usize, n_frames: usize, n_mels: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(pcm);
++        a.add(window);
++        a.add(fb);
++        a.add(cos_tab);
++        a.add(sin_tab);
++        a.add(out_mel);
++        a.add(frame_max);
++        a.add(@as(i32, @intCast(n_samples)));
++        a.add(@as(i32, @intCast(n_frames)));
++        a.add(@as(i32, @intCast(n_mels)));
++        try k.go(.mel_stft, s, n_frames, 1, 256, &a);
++    }
++
++    pub fn melReduceMax(k: *const Kernels, s: cuda.Stream, frame_max: u64, global_max: u64, n_frames: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(frame_max);
++        a.add(global_max);
++        a.add(@as(i32, @intCast(n_frames)));
++        try k.go(.mel_reduce_max, s, 1, 1, 256, &a);
++    }
++
++    pub fn melNormalizeF16(k: *const Kernels, s: cuda.Stream, in_mel: u64, global_max: u64, out_f16: u64, total: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(in_mel);
++        a.add(global_max);
++        a.add(out_f16);
++        a.add(@as(i32, @intCast(total)));
++        try k.go(.mel_normalize_f16, s, (total + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn im2colConv1(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, c_in: usize, t_in: usize) !void {
++        const total = t_in * c_in * 3;
++        var a: cuda.Args = .{};
++        a.add(src);
++        a.add(dst);
++        a.add(@as(i32, @intCast(c_in)));
++        a.add(@as(i32, @intCast(t_in)));
++        try k.go(.im2col_cf_k3s1, s, (total + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn im2colConv2(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, c_in: usize, t_in: usize, t_out: usize) !void {
++        const total = t_out * c_in * 3;
++        var a: cuda.Args = .{};
++        a.add(src);
++        a.add(dst);
++        a.add(@as(i32, @intCast(c_in)));
++        a.add(@as(i32, @intCast(t_in)));
++        a.add(@as(i32, @intCast(t_out)));
++        try k.go(.im2col_rm_k3s2, s, (total + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn gelu(k: *const Kernels, s: cuda.Stream, x: u64, n: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(@as(i32, @intCast(n)));
++        try k.go(.gelu_f16, s, (n + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn addBiasGelu(k: *const Kernels, s: cuda.Stream, x: u64, bias: u64, rows: usize, cols: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(bias);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(cols)));
++        try k.go(.add_bias_gelu_f16, s, (rows * cols + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn addPos(k: *const Kernels, s: cuda.Stream, x: u64, pos: u64, n: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(pos);
++        a.add(@as(i32, @intCast(n)));
++        try k.go(.add_pos_f16, s, (n + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn addResidual(k: *const Kernels, s: cuda.Stream, y: u64, r: u64, n: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(y);
++        a.add(r);
++        a.add(@as(i32, @intCast(n)));
++        try k.go(.add_residual_f16, s, (n + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn addBiasResidual(k: *const Kernels, s: cuda.Stream, y: u64, bias: u64, r: u64, rows: usize, cols: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(y);
++        a.add(bias);
++        a.add(r);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(cols)));
++        try k.go(.add_bias_residual_f16, s, (rows * cols + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn addBias(k: *const Kernels, s: cuda.Stream, y: u64, bias: u64, rows: usize, cols: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(y);
++        a.add(bias);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(cols)));
++        try k.go(.add_bias_f16, s, (rows * cols + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn layerNorm(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, b: u64, y: u64, rows: usize, d: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(w);
++        a.add(b);
++        a.add(y);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(d)));
++        try k.go(.layernorm_f16, s, rows, 1, 256, &a);
++    }
++
++    pub fn encAttn(k: *const Kernels, s: cuda.Stream, q: u64, kk: u64, v: u64, out: u64, t: usize, h: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(q);
++        a.add(kk);
++        a.add(v);
++        a.add(out);
++        a.add(@as(i32, @intCast(t)));
++        a.add(@as(i32, @intCast(h)));
++        try k.go(.enc_attn_hd64, s, (t + 3) / 4, h, 128, &a);
++    }
++
++    pub fn decEmbed(k: *const Kernels, s: cuda.Stream, tokens: u64, tok_emb: u64, pos_emb: u64, out: u64, b: usize, t_q: usize, pos_offset: usize, d: usize, emb_scale: f32) !void {
++        var a: cuda.Args = .{};
++        a.add(tokens);
++        a.add(tok_emb);
++        a.add(pos_emb);
++        a.add(out);
++        a.add(@as(i32, @intCast(b)));
++        a.add(@as(i32, @intCast(t_q)));
++        a.add(@as(i32, @intCast(pos_offset)));
++        a.add(@as(i32, @intCast(d)));
++        a.add(emb_scale);
++        try k.go(.dec_embed, s, b * t_q, 1, 256, &a);
++    }
++
++    pub fn decKvStore(k: *const Kernels, s: cuda.Stream, k_cur: u64, v_cur: u64, k_cache: u64, v_cache: u64, b: usize, t_q: usize, pos_offset: usize, max_pos: usize, d: usize) !void {
++        const total = b * t_q * d;
++        var a: cuda.Args = .{};
++        a.add(k_cur);
++        a.add(v_cur);
++        a.add(k_cache);
++        a.add(v_cache);
++        a.add(@as(i32, @intCast(b)));
++        a.add(@as(i32, @intCast(t_q)));
++        a.add(@as(i32, @intCast(pos_offset)));
++        a.add(@as(i32, @intCast(max_pos)));
++        a.add(@as(i32, @intCast(d)));
++        try k.go(.dec_kv_store, s, (total + 255) / 256, 1, 256, &a);
++    }
++
++    pub fn decSelfAttn(k: *const Kernels, s: cuda.Stream, q: u64, k_cache: u64, v_cache: u64, out: u64, b: usize, t_q: usize, pos_offset: usize, max_pos: usize, h: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(q);
++        a.add(k_cache);
++        a.add(v_cache);
++        a.add(out);
++        a.add(@as(i32, @intCast(b)));
++        a.add(@as(i32, @intCast(t_q)));
++        a.add(@as(i32, @intCast(pos_offset)));
++        a.add(@as(i32, @intCast(max_pos)));
++        a.add(@as(i32, @intCast(h)));
++        try k.go(.dec_self_attn_hd64, s, b * t_q, h, 128, &a);
++    }
++
++    pub fn decCrossAttn(k: *const Kernels, s: cuda.Stream, q: u64, cross_k: u64, cross_v: u64, out: u64, b: usize, t_q: usize, t_enc: usize, h: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(q);
++        a.add(cross_k);
++        a.add(cross_v);
++        a.add(out);
++        a.add(@as(i32, @intCast(b)));
++        a.add(@as(i32, @intCast(t_q)));
++        a.add(@as(i32, @intCast(t_enc)));
++        a.add(@as(i32, @intCast(h)));
++        try k.go(.dec_cross_attn_hd64, s, b * t_q, h, 128, &a);
++    }
++
++    pub fn reorderKv(k: *const Kernels, s: cuda.Stream, k_src: u64, v_src: u64, k_dst: u64, v_dst: u64, parents: u64, n_layers: usize, b: usize, max_beams: usize, seq_len: usize, max_pos: usize, d: usize) !void {
++        if (seq_len == 0) return;
++        var a: cuda.Args = .{};
++        a.add(k_src);
++        a.add(v_src);
++        a.add(k_dst);
++        a.add(v_dst);
++        a.add(parents);
++        a.add(@as(i32, @intCast(n_layers)));
++        a.add(@as(i32, @intCast(b)));
++        a.add(@as(i32, @intCast(max_beams)));
++        a.add(@as(i32, @intCast(seq_len)));
++        a.add(@as(i32, @intCast(max_pos)));
++        a.add(@as(i32, @intCast(d)));
++        try k.go(.reorder_kv, s, n_layers * b, seq_len, 256, &a);
++    }
++
++    pub fn logSoftmaxF32(k: *const Kernels, s: cuda.Stream, logits: u64, b: usize, v: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(@as(i32, @intCast(b)));
++        a.add(@as(i32, @intCast(v)));
++        try k.go(.log_softmax_f32, s, b, 1, 256, &a);
++    }
++};
+diff --git a/zig/src/families/whisper/mel.zig b/zig/src/families/whisper/mel.zig
+new file mode 100644
+index 0000000..b6bc0e2
+--- /dev/null
++++ b/zig/src/families/whisper/mel.zig
+@@ -0,0 +1,84 @@
++//! Whisper log-mel preprocessing tables (n_fft=400, hop=160, 16 kHz, Slaney mel filterbank).
++//! Matches Hugging Face WhisperFeatureExtractor / librosa slaney mel filters.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const sample_rate: usize = 16000;
++pub const n_fft: usize = 400;
++pub const hop_length: usize = 160;
++pub const chunk_seconds: usize = 30;
++pub const chunk_samples: usize = sample_rate * chunk_seconds; // 480,000
++pub const chunk_frames: usize = chunk_samples / hop_length; // 3,000
++pub const n_bins: usize = n_fft / 2 + 1; // 201
++
++fn hzToMel(f: f64) f64 {
++    const f_sp: f64 = 200.0 / 3.0;
++    const min_log_hz: f64 = 1000.0;
++    const min_log_mel: f64 = min_log_hz / f_sp; // 15.0
++    const logstep: f64 = @log(6.4) / 27.0;
++    return if (f >= min_log_hz) min_log_mel + @log(f / min_log_hz) / logstep else f / f_sp;
++}
++
++fn melToHz(m: f64) f64 {
++    const f_sp: f64 = 200.0 / 3.0;
++    const min_log_hz: f64 = 1000.0;
++    const min_log_mel: f64 = min_log_hz / f_sp;
++    const logstep: f64 = @log(6.4) / 27.0;
++    return if (m >= min_log_mel) min_log_hz * @exp(logstep * (m - min_log_mel)) else m * f_sp;
++}
++
++/// Slaney area-normalized mel filterbank in [n_mels][n_bins] row-major float32 layout (ready for GPU kernel).
++pub fn slaneyFilterbank(a: Allocator, n_mels: usize) ![]f32 {
++    const out = try a.alloc(f32, n_mels * n_bins);
++    errdefer a.free(out);
++    const edges = try a.alloc(f64, n_mels + 2);
++    defer a.free(edges);
++    const lo = hzToMel(0.0);
++    const hi = hzToMel(@as(f64, @floatFromInt(sample_rate)) / 2.0);
++    for (edges, 0..) |*e, i| {
++        e.* = melToHz(lo + (hi - lo) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n_mels + 1)));
++    }
++    for (0..n_mels) |m| {
++        const enorm = 2.0 / (edges[m + 2] - edges[m]);
++        for (0..n_bins) |b| {
++            const f = (@as(f64, @floatFromInt(sample_rate)) / 2.0) * @as(f64, @floatFromInt(b)) / @as(f64, @floatFromInt(n_bins - 1));
++            const lower = (f - edges[m]) / (edges[m + 1] - edges[m]);
++            const upper = (edges[m + 2] - f) / (edges[m + 2] - edges[m + 1]);
++            out[m * n_bins + b] = @floatCast(@max(0.0, @min(lower, upper)) * enorm);
++        }
++    }
++    return out;
++}
++
++/// Periodic Hann window of length n_fft = 400 (matches np.hanning(401)[:-1] / torch.hann_window(400, periodic=True)).
++pub fn hannWindow() [n_fft]f32 {
++    var w: [n_fft]f32 = undefined;
++    for (&w, 0..) |*v, i| {
++        v.* = @floatCast(0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n_fft))));
++    }
++    return w;
++}
++
++/// Precomputed DFT twiddle tables cos(-2*pi*k/400) and sin(-2*pi*k/400) for k = 0..399.
++pub fn dftTables() struct { cos: [n_fft]f32, sin: [n_fft]f32 } {
++    var c: [n_fft]f32 = undefined;
++    var s: [n_fft]f32 = undefined;
++    for (0..n_fft) |k| {
++        const angle = -2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(n_fft));
++        c[k] = @floatCast(@cos(angle));
++        s[k] = @floatCast(@sin(angle));
++    }
++    return .{ .cos = c, .sin = s };
++}
++
++test "mel: slaney 128-bin filterbank and periodic Hann window properties" {
++    const fb = try slaneyFilterbank(std.testing.allocator, 128);
++    defer std.testing.allocator.free(fb);
++    try std.testing.expectEqual(@as(usize, 128 * 201), fb.len);
++    // DC bin is 0 across all mel bands
++    for (0..128) |m| try std.testing.expectEqual(@as(f32, 0.0), fb[m * n_bins]);
++    // Window endpoints: w[0] == 0, w[200] == 1
++    const w = hannWindow();
++    try std.testing.expectApproxEqAbs(@as(f32, 0.0), w[0], 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f32, 1.0), w[200], 1e-6);
++}
+diff --git a/zig/src/families/whisper/weights.zig b/zig/src/families/whisper/weights.zig
+new file mode 100644
+index 0000000..92c3f65
+--- /dev/null
++++ b/zig/src/families/whisper/weights.zig
+@@ -0,0 +1,217 @@
++//! FP16 Whisper safetensors weight loader onto CUDA device memory (supports "" or "large." / "turbo." prefixes).
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const cfg = @import("config.zig");
++const Allocator = std.mem.Allocator;
++
++pub const EncLayer = struct {
++    ln1_w: u64,
++    ln1_b: u64,
++    q_w: u64,
++    q_b: u64,
++    k_w: u64, // Whisper k_proj has no bias
++    v_w: u64,
++    v_b: u64,
++    o_w: u64,
++    o_b: u64,
++    ln2_w: u64,
++    ln2_b: u64,
++    fc1_w: u64,
++    fc1_b: u64,
++    fc2_w: u64,
++    fc2_b: u64,
++};
++
++pub const DecLayer = struct {
++    ln1_w: u64,
++    ln1_b: u64,
++    self_q_w: u64,
++    self_q_b: u64,
++    self_k_w: u64, // no bias
++    self_v_w: u64,
++    self_v_b: u64,
++    self_o_w: u64,
++    self_o_b: u64,
++    ln2_w: u64,
++    ln2_b: u64,
++    cross_q_w: u64,
++    cross_q_b: u64,
++    cross_k_w: u64, // no bias
++    cross_v_w: u64,
++    cross_v_b: u64,
++    cross_o_w: u64,
++    cross_o_b: u64,
++    ln3_w: u64,
++    ln3_b: u64,
++    fc1_w: u64,
++    fc1_b: u64,
++    fc2_w: u64,
++    fc2_b: u64,
++};
++
++pub const ModelWeights = struct {
++    gpa: Allocator,
++    config: cfg.ModelConfig,
++    bufs: std.ArrayList(cuda.DeviceBuffer) = .empty,
++    bytes: u64 = 0,
++
++    // Encoder
++    conv1_w: u64 = 0, // [d_model, num_mel_bins, 3] F16
++    conv1_b: u64 = 0, // [d_model] F16
++    conv2_w: u64 = 0, // [d_model, d_model, 3] F16
++    conv2_b: u64 = 0, // [d_model] F16
++    enc_pos: u64 = 0, // [max_source_positions, d_model] F16
++    enc_layers: []EncLayer = &.{},
++    enc_ln_w: u64 = 0, // [d_model] F16
++    enc_ln_b: u64 = 0, // [d_model] F16
++
++    // Decoder
++    dec_tok_emb: u64 = 0, // [vocab_size, d_model] F16 (also tied lm_head)
++    dec_pos_emb: u64 = 0, // [max_target_positions, d_model] F16
++    dec_layers: []DecLayer = &.{},
++    dec_ln_w: u64 = 0, // [d_model] F16
++    dec_ln_b: u64 = 0, // [d_model] F16
++
++    pub fn deinit(w: *ModelWeights) void {
++        for (w.bufs.items) |*b| b.free();
++        w.bufs.deinit(w.gpa);
++        w.gpa.free(w.enc_layers);
++        w.gpa.free(w.dec_layers);
++    }
++
++    pub fn load(gpa: Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, m: cfg.ModelConfig, prefix: []const u8) !ModelWeights {
++        var w: ModelWeights = .{ .gpa = gpa, .config = m };
++        errdefer w.deinit();
++        w.enc_layers = try gpa.alloc(EncLayer, m.encoder_layers);
++        w.dec_layers = try gpa.alloc(DecLayer, m.decoder_layers);
++
++        var l: Loader = .{ .w = &w, .d = d, .ck = ck, .prefix = prefix };
++        const dm: usize = m.d_model;
++        const mels: usize = m.num_mel_bins;
++        const eff: usize = m.encoder_ffn_dim;
++        const dff: usize = m.decoder_ffn_dim;
++
++        w.conv1_w = try l.tensor("model.encoder.conv1.weight", &.{ dm, mels, 3 });
++        w.conv1_b = try l.tensor("model.encoder.conv1.bias", &.{dm});
++        w.conv2_w = try l.tensor("model.encoder.conv2.weight", &.{ dm, dm, 3 });
++        w.conv2_b = try l.tensor("model.encoder.conv2.bias", &.{dm});
++        w.enc_pos = try l.tensor("model.encoder.embed_positions.weight", &.{ m.max_source_positions, dm });
++        w.enc_ln_w = try l.tensor("model.encoder.layer_norm.weight", &.{dm});
++        w.enc_ln_b = try l.tensor("model.encoder.layer_norm.bias", &.{dm});
++
++        for (w.enc_layers, 0..) |*layer, idx| {
++            layer.* = .{
++                .ln1_w = try l.layerTensor("model.encoder.layers", idx, "self_attn_layer_norm.weight", &.{dm}),
++                .ln1_b = try l.layerTensor("model.encoder.layers", idx, "self_attn_layer_norm.bias", &.{dm}),
++                .q_w = try l.layerTensor("model.encoder.layers", idx, "self_attn.q_proj.weight", &.{ dm, dm }),
++                .q_b = try l.layerTensor("model.encoder.layers", idx, "self_attn.q_proj.bias", &.{dm}),
++                .k_w = try l.layerTensor("model.encoder.layers", idx, "self_attn.k_proj.weight", &.{ dm, dm }),
++                .v_w = try l.layerTensor("model.encoder.layers", idx, "self_attn.v_proj.weight", &.{ dm, dm }),
++                .v_b = try l.layerTensor("model.encoder.layers", idx, "self_attn.v_proj.bias", &.{dm}),
++                .o_w = try l.layerTensor("model.encoder.layers", idx, "self_attn.out_proj.weight", &.{ dm, dm }),
++                .o_b = try l.layerTensor("model.encoder.layers", idx, "self_attn.out_proj.bias", &.{dm}),
++                .ln2_w = try l.layerTensor("model.encoder.layers", idx, "final_layer_norm.weight", &.{dm}),
++                .ln2_b = try l.layerTensor("model.encoder.layers", idx, "final_layer_norm.bias", &.{dm}),
++                .fc1_w = try l.layerTensor("model.encoder.layers", idx, "fc1.weight", &.{ eff, dm }),
++                .fc1_b = try l.layerTensor("model.encoder.layers", idx, "fc1.bias", &.{eff}),
++                .fc2_w = try l.layerTensor("model.encoder.layers", idx, "fc2.weight", &.{ dm, eff }),
++                .fc2_b = try l.layerTensor("model.encoder.layers", idx, "fc2.bias", &.{dm}),
++            };
++        }
++
++        w.dec_tok_emb = try l.tensor("model.decoder.embed_tokens.weight", &.{ m.vocab_size, dm });
++        w.dec_pos_emb = try l.tensor("model.decoder.embed_positions.weight", &.{ m.max_target_positions, dm });
++        w.dec_ln_w = try l.tensor("model.decoder.layer_norm.weight", &.{dm});
++        w.dec_ln_b = try l.tensor("model.decoder.layer_norm.bias", &.{dm});
++
++        for (w.dec_layers, 0..) |*layer, idx| {
++            layer.* = .{
++                .ln1_w = try l.layerTensor("model.decoder.layers", idx, "self_attn_layer_norm.weight", &.{dm}),
++                .ln1_b = try l.layerTensor("model.decoder.layers", idx, "self_attn_layer_norm.bias", &.{dm}),
++                .self_q_w = try l.layerTensor("model.decoder.layers", idx, "self_attn.q_proj.weight", &.{ dm, dm }),
++                .self_q_b = try l.layerTensor("model.decoder.layers", idx, "self_attn.q_proj.bias", &.{dm}),
++                .self_k_w = try l.layerTensor("model.decoder.layers", idx, "self_attn.k_proj.weight", &.{ dm, dm }),
++                .self_v_w = try l.layerTensor("model.decoder.layers", idx, "self_attn.v_proj.weight", &.{ dm, dm }),
++                .self_v_b = try l.layerTensor("model.decoder.layers", idx, "self_attn.v_proj.bias", &.{dm}),
++                .self_o_w = try l.layerTensor("model.decoder.layers", idx, "self_attn.out_proj.weight", &.{ dm, dm }),
++                .self_o_b = try l.layerTensor("model.decoder.layers", idx, "self_attn.out_proj.bias", &.{dm}),
++                .ln2_w = try l.layerTensor("model.decoder.layers", idx, "encoder_attn_layer_norm.weight", &.{dm}),
++                .ln2_b = try l.layerTensor("model.decoder.layers", idx, "encoder_attn_layer_norm.bias", &.{dm}),
++                .cross_q_w = try l.layerTensor("model.decoder.layers", idx, "encoder_attn.q_proj.weight", &.{ dm, dm }),
++                .cross_q_b = try l.layerTensor("model.decoder.layers", idx, "encoder_attn.q_proj.bias", &.{dm}),
++                .cross_k_w = try l.layerTensor("model.decoder.layers", idx, "encoder_attn.k_proj.weight", &.{ dm, dm }),
++                .cross_v_w = try l.layerTensor("model.decoder.layers", idx, "encoder_attn.v_proj.weight", &.{ dm, dm }),
++                .cross_v_b = try l.layerTensor("model.decoder.layers", idx, "encoder_attn.v_proj.bias", &.{dm}),
++                .cross_o_w = try l.layerTensor("model.decoder.layers", idx, "encoder_attn.out_proj.weight", &.{ dm, dm }),
++                .cross_o_b = try l.layerTensor("model.decoder.layers", idx, "encoder_attn.out_proj.bias", &.{dm}),
++                .ln3_w = try l.layerTensor("model.decoder.layers", idx, "final_layer_norm.weight", &.{dm}),
++                .ln3_b = try l.layerTensor("model.decoder.layers", idx, "final_layer_norm.bias", &.{dm}),
++                .fc1_w = try l.layerTensor("model.decoder.layers", idx, "fc1.weight", &.{ dff, dm }),
++                .fc1_b = try l.layerTensor("model.decoder.layers", idx, "fc1.bias", &.{dff}),
++                .fc2_w = try l.layerTensor("model.decoder.layers", idx, "fc2.weight", &.{ dm, dff }),
++                .fc2_b = try l.layerTensor("model.decoder.layers", idx, "fc2.bias", &.{dm}),
++            };
++        }
++
++        return w;
++    }
++};
++
++const Loader = struct {
++    w: *ModelWeights,
++    d: *const cuda.Driver,
++    ck: *core.Checkpoint,
++    prefix: []const u8,
++
++    fn uploadF16(l: *Loader, name: []const u8, shape: []const usize) !u64 {
++        const t = try l.ck.get(name);
++        if (t.rank != shape.len) return error.UnexpectedTensorShape;
++        for (shape, 0..) |dim, i| if (t.shape[i] != dim) return error.UnexpectedTensorShape;
++
++        if (t.dtype == .f16) {
++            return l.allocAndUpload(t.bytes);
++        }
++        // Also support F32 or BF16 Whisper checkpoints by converting once to F16 at load time.
++        var elem_count: usize = 1;
++        for (shape) |dim| elem_count *= dim;
++        const conv = try l.w.gpa.alloc(u16, elem_count);
++        defer l.w.gpa.free(conv);
++        if (t.dtype == .f32) {
++            for (conv, 0..) |*dst, i| {
++                const v: f32 = @bitCast(std.mem.readInt(u32, t.bytes[i * 4 ..][0..4], .little));
++                dst.* = @bitCast(@as(f16, @floatCast(v)));
++            }
++        } else if (t.dtype == .bf16) {
++            for (conv, 0..) |*dst, i| {
++                const bits: u32 = @as(u32, std.mem.readInt(u16, t.bytes[i * 2 ..][0..2], .little)) << 16;
++                const v: f32 = @bitCast(bits);
++                dst.* = @bitCast(@as(f16, @floatCast(v)));
++            }
++        } else {
++            return error.UnsupportedTensorDtype;
++        }
++        return l.allocAndUpload(std.mem.sliceAsBytes(conv));
++    }
++
++    fn allocAndUpload(l: *Loader, bytes: []const u8) !u64 {
++        var b = try cuda.DeviceBuffer.alloc(l.d, @max(bytes.len, 256));
++        errdefer b.free();
++        try b.upload(0, bytes);
++        try l.w.bufs.append(l.w.gpa, b);
++        l.w.bytes += bytes.len;
++        return b.ptr;
++    }
++
++    fn tensor(l: *Loader, suffix: []const u8, shape: []const usize) !u64 {
++        var buf: [160]u8 = undefined;
++        const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ l.prefix, suffix });
++        return l.uploadF16(name, shape);
++    }
++
++    fn layerTensor(l: *Loader, base: []const u8, idx: usize, suffix: []const u8, shape: []const usize) !u64 {
++        var buf: [192]u8 = undefined;
++        const name = try std.fmt.bufPrint(&buf, "{s}{s}.{d}.{s}", .{ l.prefix, base, idx, suffix });
++        return l.uploadF16(name, shape);
++    }
++};
+diff --git a/zig/src/families/whisper/whisper.zig b/zig/src/families/whisper/whisper.zig
+new file mode 100644
+index 0000000..85ce47a
+--- /dev/null
++++ b/zig/src/families/whisper/whisper.zig
+@@ -0,0 +1,13 @@
++//! Whisper and Edda-Duo CUDA family module (edda-v0.2-large, edda-v0.2 turbo, edda-v0.2-duo).
++pub const config = @import("config.zig");
++pub const mel = @import("mel.zig");
++pub const weights = @import("weights.zig");
++pub const kernels = @import("kernels.zig");
++pub const engine = @import("engine.zig");
++pub const decode = @import("decode.zig");
++
++test {
++    _ = config;
++    _ = mel;
++    _ = decode;
++}
+diff --git a/zig/src/native/cuda_families.zig b/zig/src/native/cuda_families.zig
+index 3292de5..1ac757e 100644
+--- a/zig/src/native/cuda_families.zig
++++ b/zig/src/native/cuda_families.zig
+@@ -24,7 +24,7 @@ const aliases: usize = blk: {
+ };
+ 
+ pub const families: []const api.Family = blk: {
+-    var out: [registry.len + 6 + aliases]api.Family = undefined;
++    var out: [registry.len + 8 + aliases]api.Family = undefined;
+     for (registry, 0..) |F, i| out[i] = .{ .model_type = F.model_type, .formats = F.formats, .decision_formats = if (@hasDecl(F, "decision_formats")) F.decision_formats else &.{} };
+     out[registry.len] = lfm2.family;
+     out[registry.len + 1] = .{ .model_type = "fish_omni", .formats = &.{"fp8-block128"} };
+@@ -32,7 +32,9 @@ pub const families: []const api.Family = blk: {
+     out[registry.len + 3] = .{ .model_type = "qwen4_text", .formats = @import("qwen4").family.native_host.formats };
+     out[registry.len + 4] = .{ .model_type = qwen3.native.model_type, .formats = qwen3.native.formats };
+     out[registry.len + 5] = .{ .model_type = "zonos3", .formats = &.{"bf16"} };
+-    var at: usize = registry.len + 6;
++    out[registry.len + 6] = .{ .model_type = "whisper", .formats = &.{ "fp16", "bf16", "fp32" }, .raw_text = false };
++    out[registry.len + 7] = .{ .model_type = "edda_duo", .formats = &.{ "fp16", "bf16", "fp32" }, .raw_text = false };
++    var at: usize = registry.len + 8;
+     for (registry) |F| if (@hasDecl(F, "cuda_also_model_types")) for (F.cuda_also_model_types) |alias| {
+         out[at] = .{ .model_type = alias, .formats = F.formats, .decision_formats = if (@hasDecl(F, "decision_formats")) F.decision_formats else &.{} };
+         at += 1;
+@@ -42,7 +44,7 @@ pub const families: []const api.Family = blk: {
+ };
+ 
+ test "every registered family and d1's decision engine are listed for capabilities" {
+-    try std.testing.expectEqual(@as(usize, registry.len + 6 + aliases), families.len);
++    try std.testing.expectEqual(@as(usize, registry.len + 8 + aliases), families.len);
+     try std.testing.expectEqualStrings("nemotron_h", families[0].model_type);
+     try std.testing.expectEqualStrings("lfm2_moe", families[registry.len - 2].model_type);
+     try std.testing.expectEqualStrings("inkling2_loop", families[registry.len - 1].model_type);
+@@ -50,6 +52,8 @@ test "every registered family and d1's decision engine are listed for capabiliti
+     try std.testing.expectEqualStrings("qwen4_text", families[registry.len + 3].model_type);
+     try std.testing.expectEqualStrings("qwen3", families[registry.len + 4].model_type);
+     try std.testing.expectEqualStrings("zonos3", families[registry.len + 5].model_type);
++    try std.testing.expectEqualStrings("whisper", families[registry.len + 6].model_type);
++    try std.testing.expectEqualStrings("edda_duo", families[registry.len + 7].model_type);
+ }
+ 
+ test "CUDA aliases: each is listed for capabilities, model info and benchmarks, with its family's formats" {
+diff --git a/zig/src/native/cuda_open.zig b/zig/src/native/cuda_open.zig
+index 2bcac86..d28bca4 100644
+--- a/zig/src/native/cuda_open.zig
++++ b/zig/src/native/cuda_open.zig
+@@ -11,6 +11,8 @@ pub const Answer = union(enum) { not_mine, opened: ?api.Opened };
+ pub fn special(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !Answer {
+     if (std.mem.eql(u8, o.model_type, "fish_omni")) return .{ .opened = try @import("drama_open.zig").open(a, gpa, io, o, problem) };
+     if (std.mem.eql(u8, o.model_type, "zonos3")) return .{ .opened = try @import("zonos_open.zig").open(a, gpa, io, o, problem) };
++    if (std.mem.eql(u8, o.model_type, "whisper") or std.mem.eql(u8, o.model_type, "edda_duo"))
++        return .{ .opened = try @import("whisper_open.zig").open(a, gpa, io, o, problem) };
+     if (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text")) return .{ .opened = try @import("qwen4_cuda.zig").open(a, gpa, io, o, problem) };
+     const lfm2 = @import("lfm2.zig");
+     if (!std.mem.eql(u8, o.model_type, lfm2.family.model_type)) return .not_mine;
+diff --git a/zig/src/native/cuda_refusal.zig b/zig/src/native/cuda_refusal.zig
+index a17c2a8..29a8dd4 100644
+--- a/zig/src/native/cuda_refusal.zig
++++ b/zig/src/native/cuda_refusal.zig
+@@ -86,8 +86,10 @@ pub fn backend(o: api.Open) ?[]const u8 {
+     if (o.learn != null and !o.learn_conversations) return "--learn learns shared prompt prefixes on Macs only; CUDA keeps conversation states on disk with --learn-conversations: serve with it, or without --learn, --learn-dir or --learn-gib";
+     if (o.speed_up != null) return "--speed-up links two Macs: serve without --speed-up on CUDA";
+     if (o.prompt_cache_over_cap) return "--prompt-cache-over-cap lifts a Mac's 70% cap: on CUDA the prompt cache takes at most the memory the weights and streams leave, so serve without it";
+-    // Fish and Qwen4 open outside family(), so their --tp is refused here
+-    if (std.mem.eql(u8, o.model_type, "fish_omni") or std.mem.eql(u8, o.model_type, "zonos3") or std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text"))
++    // Fish, Zonos, Whisper/Edda-Duo and Qwen4 open outside family(), so their --tp is refused here
++    if (std.mem.eql(u8, o.model_type, "fish_omni") or std.mem.eql(u8, o.model_type, "zonos3") or
++        std.mem.eql(u8, o.model_type, "whisper") or std.mem.eql(u8, o.model_type, "edda_duo") or
++        std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text"))
+         if (unranked(o)) |why| return why;
+     return null;
+ }
+@@ -182,7 +184,7 @@ test "a family must consume rank options before tensor parallelism is admitted"
+     try std.testing.expect(unranked(.{ .dir = "d", .model_type = "qwen4", .rank = 0, .given = .{ .tp = true, .rank = true } }) == null);
+     try std.testing.expect(family(Single, .{ .dir = "d", .model_type = "m", .rank = 0, .given = .{ .rank = true } }) == null);
+     try std.testing.expectEqualStrings(no_ranks, lfm2(.{ .dir = "d", .model_type = "lfm2", .tp = 2 }).?);
+-    for ([_][]const u8{ "fish_omni", "zonos3", "qwen4", "qwen4_text" }) |m| {
++    for ([_][]const u8{ "fish_omni", "zonos3", "whisper", "edda_duo", "qwen4", "qwen4_text" }) |m| {
+         try std.testing.expect(backend(.{ .dir = "d", .model_type = m, .tp = 1 }) == null);
+         try std.testing.expectEqualStrings(no_ranks, backend(.{ .dir = "d", .model_type = m, .tp = 2 }).?);
+     }
+diff --git a/zig/src/native/whisper_host.zig b/zig/src/native/whisper_host.zig
+new file mode 100644
+index 0000000..e4dd6dc
+--- /dev/null
++++ b/zig/src/native/whisper_host.zig
+@@ -0,0 +1,183 @@
++//! Native CUDA host wrapper for Whisper and Edda-Duo ASR engines behind engine_api.Engine.
++const std = @import("std");
++const api = @import("engine_api");
++const whisper = @import("whisper_cuda");
++const cuda = @import("cuda");
++const Allocator = std.mem.Allocator;
++
++pub const Options = struct {
++    device: u32 = 0,
++    max_beams: u32 = whisper.engine.default_max_beams,
++    default_beams_override: ?u32 = null,
++    default_language_override: ?[]const u8 = null,
++    admit: ?Admit = null,
++    refusal: ?*Refusal = null,
++};
++
++pub const Admit = struct {
++    ptr: *anyopaque,
++    room: *const fn (*anyopaque, *const cuda.Context) anyerror!u64,
++};
++
++pub const Refusal = struct {
++    need: u64 = 0,
++    room: u64 = 0,
++};
++
++const Door = struct {
++    o: Options,
++
++    fn check(p: *anyopaque, ctx: *const cuda.Context, need: u64) anyerror!void {
++        const d: *Door = @ptrCast(@alignCast(p));
++        const a = d.o.admit orelse return;
++        const room = try a.room(a.ptr, ctx);
++        if (need <= room) return;
++        if (d.o.refusal) |r| r.* = .{ .need = need, .room = room };
++        return error.InsufficientDeviceMemory;
++    }
++};
++
++const Host = struct {
++    gpa: Allocator,
++    io: std.Io,
++    e: *whisper.engine.Engine,
++    mutex: std.Io.Mutex = .init,
++    closing: std.atomic.Value(bool) = .init(false),
++    running: std.atomic.Value(u32) = .init(0),
++    info_val: api.Info,
++    startup_line: []u8,
++    lang_buf: ?[]u8 = null,
++
++    fn info(ctx: *anyopaque) api.Info {
++        const h: *Host = @ptrCast(@alignCast(ctx));
++        return h.info_val;
++    }
++
++    fn submit(_: *anyopaque, _: api.Id, _: *const api.Request, _: api.Sink) api.SubmitError!void {
++        return error.InvalidRequest;
++    }
++
++    fn transcribe(ctx: *anyopaque, gpa: Allocator, req: *const api.TranscribeRequest) api.TranscribeError!api.TranscribeResult {
++        const h: *Host = @ptrCast(@alignCast(ctx));
++        if (h.closing.load(.seq_cst)) return error.Closed;
++        h.mutex.lockUncancelable(h.io);
++        defer h.mutex.unlock(h.io);
++        if (h.closing.load(.seq_cst)) return error.Closed;
++        _ = h.running.fetchAdd(1, .seq_cst);
++        defer _ = h.running.fetchSub(1, .seq_cst);
++        return whisper.decode.transcribe(h.e, h.io, gpa, req) catch |err| switch (err) {
++            error.OutOfMemory => return error.OutOfMemory,
++            error.InvalidRequest => return error.InvalidRequest,
++            else => return error.Failed,
++        };
++    }
++
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++
++    fn status(ctx: *anyopaque, out: *api.Status, _: []u32) void {
++        const h: *Host = @ptrCast(@alignCast(ctx));
++        out.* = .{
++            .healthy = !h.closing.load(.seq_cst),
++            .running = h.running.load(.seq_cst),
++        };
++    }
++
++    fn memory(ctx: *anyopaque, _: bool) ?api.Memory {
++        const h: *Host = @ptrCast(@alignCast(ctx));
++        return .{
++            .active = h.e.device_bytes,
++            .peak = h.e.device_bytes,
++        };
++    }
++
++    fn close(ctx: *anyopaque) void {
++        const h: *Host = @ptrCast(@alignCast(ctx));
++        h.closing.store(true, .seq_cst);
++        h.mutex.lockUncancelable(h.io);
++        h.mutex.unlock(h.io);
++        h.e.close();
++        h.gpa.free(h.startup_line);
++        if (h.lang_buf) |lb| h.gpa.free(lb);
++        h.gpa.destroy(h);
++    }
++
++    const vtable: api.Engine.VTable = .{
++        .info = info,
++        .submit = submit,
++        .transcribe = transcribe,
++        .cancel = cancel,
++        .status = status,
++        .memory = memory,
++    };
++};
++
++pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options) !api.Opened {
++    var door: Door = .{ .o = o };
++    const admit: ?whisper.engine.Engine.Admit = if (o.admit != null) .{ .ptr = &door, .check = Door.check } else null;
++    const e = try whisper.engine.Engine.open(gpa, io, dir, o.device, o.max_beams, admit);
++    errdefer e.close();
++
++    var lang_buf: ?[]u8 = null;
++    errdefer if (lang_buf) |lb| gpa.free(lb);
++    const default_lang: []const u8 = if (o.default_language_override) |l| blk: {
++        const norm = whisper.config.normalizeLangCode(l);
++        if (e.cfg.gen.languageToken(norm) == null) return error.InvalidLanguage;
++        lang_buf = try gpa.dupe(u8, norm);
++        break :blk lang_buf.?;
++    } else e.cfg.gen.default_language;
++
++    const default_beams = @min(o.default_beams_override orelse e.cfg.gen.default_beams, o.max_beams);
++    e.cfg.gen.default_beams = default_beams;
++    e.cfg.gen.default_language = default_lang;
++
++    const kind_label: []const u8 = if (e.cfg.is_duo)
++        "edda-duo (large 32+32 + turbo 32+4)"
++    else if (e.cfg.primary.decoder_layers <= 4)
++        "whisper-turbo (32+4)"
++    else
++        "whisper (32+32)";
++
++    const startup = try std.fmt.allocPrint(
++        gpa,
++        "whisper: {s}, fp16, {d:.2} GiB device memory, default language={s}, beams={d} (max {d})",
++        .{
++            kind_label,
++            @as(f64, @floatFromInt(e.device_bytes)) / (1024.0 * 1024.0 * 1024.0),
++            default_lang,
++            default_beams,
++            o.max_beams,
++        },
++    );
++    errdefer gpa.free(startup);
++
++    const h = try gpa.create(Host);
++    h.* = .{
++        .gpa = gpa,
++        .io = io,
++        .e = e,
++        .startup_line = startup,
++        .lang_buf = lang_buf,
++        .info_val = .{
++            .name = if (e.cfg.is_duo) "edda-duo" else "whisper",
++            .text_generation = false,
++            .reasoning = false,
++            .lanes = 1,
++            .startup = startup,
++            .transcription = .{
++                .sample_rate = 16000,
++                .max_chunk_seconds = 30,
++                .default_language = default_lang,
++                .default_beams = default_beams,
++                .max_beams = o.max_beams,
++                .is_duo = e.cfg.is_duo,
++                .default_ensemble_weight = e.cfg.ensemble_weight,
++            },
++        },
++    };
++
++    return .{
++        .engine = .{ .ctx = h, .vtable = &Host.vtable },
++        .close = Host.close,
++        .ctx = h,
++    };
++}
+diff --git a/zig/src/native/whisper_open.zig b/zig/src/native/whisper_open.zig
+new file mode 100644
+index 0000000..ab910c9
+--- /dev/null
++++ b/zig/src/native/whisper_open.zig
+@@ -0,0 +1,103 @@
++//! Whisper / Edda-Duo opener on CUDA: validates flags, reads optional TF_WHISPER_* overrides, checks memory pool.
++const std = @import("std");
++const api = @import("engine_api");
++const whisper_host = @import("whisper_host.zig");
++const setting = @import("cuda_device.zig").setting;
++const memory = @import("cuda_family_memory.zig");
++const cuda = @import("cuda");
++const Allocator = std.mem.Allocator;
++
++const Room = struct {
++    var gpa: Allocator = undefined;
++    var io: std.Io = undefined;
++
++    fn room(_: *anyopaque, ctx: *const cuda.Context) anyerror!u64 {
++        var arena = std.heap.ArenaAllocator.init(gpa);
++        defer arena.deinit();
++        var problem: []const u8 = "";
++        const pool = try memory.pool(arena.allocator(), io, ctx, &problem) orelse return error.UnreadableMemoryPool;
++        return pool.room(cuda.usage(false).device);
++    }
++};
++
++fn envU32(name: [:0]const u8) ?u32 {
++    const raw = std.c.getenv(name) orelse return null;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    if (s.len == 0) return null;
++    return std.fmt.parseInt(u32, s, 10) catch null;
++}
++
++fn envStr(name: [:0]const u8) ?[]const u8 {
++    const raw = std.c.getenv(name) orelse return null;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    return if (s.len > 0) s else null;
++}
++
++pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
++    const settings = @import("sys").environment;
++    if (try settings.refusal(a, settings.Process{}, .{ .cuda = true, .slide = o.slide, .device = o.device, .segments = o.segments })) |why| {
++        problem.* = why;
++        return null;
++    }
++    if (try o.slideRefusal(a, "CUDA")) |why| {
++        problem.* = why;
++        return null;
++    }
++    if (o.tp != 1 or o.rank != 0) {
++        problem.* = "Whisper / Edda-Duo serves on one CUDA device: serve without --tp or --rank";
++        return null;
++    }
++    if (o.vision != null or o.record != null or o.recall or o.learn != null or
++        o.learn_conversations or o.speed_up != null or o.slide or o.drafter != null or
++        o.mtp_drafts != null or o.mtp_confidence != null or o.policy.len != 0)
++    {
++        problem.* = "Whisper / Edda-Duo does not support vision, learned weights, drafters, or text-engine policies";
++        return null;
++    }
++    const device = try setting(a, o.device, "TF_CUDA_DEVICE", 0, problem) orelse return null;
++
++    const max_beams: u32 = blk: {
++        const v = envU32("TF_WHISPER_MAX_BEAMS") orelse 8;
++        if (v < 1 or v > 16) {
++            problem.* = "TF_WHISPER_MAX_BEAMS must be between 1 and 16";
++            return null;
++        }
++        break :blk v;
++    };
++    const default_beams: ?u32 = blk: {
++        const v = envU32("TF_WHISPER_BEAMS") orelse break :blk null;
++        if (v < 1 or v > max_beams) {
++            problem.* = try std.fmt.allocPrint(a, "TF_WHISPER_BEAMS must be between 1 and TF_WHISPER_MAX_BEAMS ({d})", .{max_beams});
++            return null;
++        }
++        break :blk v;
++    };
++    const default_lang = envStr("TF_WHISPER_LANGUAGE");
++
++    Room.gpa = gpa;
++    Room.io = io;
++    var refusal: whisper_host.Refusal = .{};
++    const admit: whisper_host.Admit = .{ .ptr = &Room.gpa, .room = Room.room };
++    var held = try @import("cuda_schedule.zig").hold(device);
++    defer if (held) |*d| d.close();
++
++    return whisper_host.open(gpa, io, o.dir, .{
++        .device = device,
++        .max_beams = max_beams,
++        .default_beams_override = default_beams,
++        .default_language_override = default_lang,
++        .admit = admit,
++        .refusal = &refusal,
++    }) catch |e| {
++        if (e == error.InsufficientDeviceMemory) {
++            problem.* = try std.fmt.allocPrint(
++                a,
++                "Whisper / Edda-Duo needs {d:.2} GiB of device memory (max_beams={d}); {d:.2} GiB is free after the reserve",
++                .{ memory.toGib(refusal.need), max_beams, memory.toGib(refusal.room) },
++            );
++            return null;
++        }
++        problem.* = try std.fmt.allocPrint(a, "the native Whisper CUDA engine could not load the checkpoint ({s})", .{@errorName(e)});
++        return null;
++    };
++}
